@@ -16,3 +16,7 @@ build/
 node_modules/
 dist/
 .firebase/
+
+# Python bytecode
+__pycache__/
+*.pyc

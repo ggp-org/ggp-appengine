@@ -3,19 +3,20 @@
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import functools
 import http.server
 import json
 import mimetypes
-import os
 import socketserver
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 
-from playwright.sync_api import Page, Route, sync_playwright
+from playwright.async_api import BrowserContext, Page, Route, async_playwright
 
 GGP_ROOT = Path(__file__).resolve().parents[2]
 CHROME_PATH = "/usr/bin/google-chrome"
@@ -54,6 +55,14 @@ VIEWPORTS = [
     ("tablet", 768, 1024, False),
     ("desktop", 1440, 900, False),
 ]
+
+ROUTE_READY_SELECTORS = {
+    ("repository", "/"): (".repo-compact-table tbody tr", 2),
+    ("website", "/view/tiltyard/matches/"): (".ggp-matches-table tbody tr", 2),
+    ("website", "/view/tiltyard/live/"): (".ggp-live-table tbody tr", 1),
+    ("website", "/view/tiltyard/players/"): (".ggp-players-table tbody tr", 2),
+    ("website", "/view/tiltyard/games/"): (".ggp-observed-games-table tbody tr", 2),
+}
 
 MOCK_METADATA = {
     "ticTacToe": {
@@ -144,6 +153,12 @@ class ReuseTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
+
 
 def start_static_server(dist_dir: Path, spa_prefixes: Tuple[str, ...]) -> Tuple[ReuseTCPServer, int]:
     if not dist_dir.is_dir():
@@ -161,7 +176,7 @@ def start_static_server(dist_dir: Path, spa_prefixes: Tuple[str, ...]) -> Tuple[
     return server, port
 
 
-def mock_external(route: Route) -> None:
+async def mock_external(route: Route) -> None:
     url = route.request.url
     req_origin = route.request.headers.get("origin")
     headers = (
@@ -197,7 +212,7 @@ def mock_external(route: Route) -> None:
                 "matches": 611,
             },
         ]
-        route.fulfill(
+        await route.fulfill(
             status=200,
             headers=headers,
             content_type="application/json",
@@ -206,18 +221,18 @@ def mock_external(route: Route) -> None:
         return
 
     if url.startswith("http://127.0.0.1:"):
-        route.continue_()
+        await route.continue_()
         return
 
     if "/events/" in url or "/stream" in url or "text/event-stream" in route.request.headers.get("accept", ""):
-        route.fulfill(
+        await route.fulfill(
             status=200,
             headers={**headers, "cache-control": "no-cache"},
             content_type="text/event-stream",
             body=": ok\n\n",
         )
     elif "/statistics/" in url and "/overall" in url:
-        route.fulfill(
+        await route.fulfill(
             status=200,
             headers=headers,
             content_type="application/json",
@@ -240,7 +255,7 @@ def mock_external(route: Route) -> None:
             }),
         )
     elif "/reports/host/" in url:
-        route.fulfill(
+        await route.fulfill(
             status=200,
             headers=headers,
             content_type="application/json",
@@ -260,7 +275,7 @@ def mock_external(route: Route) -> None:
             }),
         )
     elif "/query/filterActiveSet," in url:
-        route.fulfill(
+        await route.fulfill(
             status=200,
             headers=headers,
             content_type="application/json",
@@ -272,7 +287,7 @@ def mock_external(route: Route) -> None:
             }),
         )
     elif "/games/metadata" in url:
-        route.fulfill(status=200, headers=headers, content_type="application/json", body=json.dumps(MOCK_METADATA))
+        await route.fulfill(status=200, headers=headers, content_type="application/json", body=json.dumps(MOCK_METADATA))
     elif "/query/filter," in url or "/api/search/matches" in url:
         matches = [
             {
@@ -308,20 +323,20 @@ def mock_external(route: Route) -> None:
             },
         ]
         body = {"matches": matches} if "/api/search/matches" in url else {"queryCursor": "", "queryMatches": matches}
-        route.fulfill(status=200, headers=headers, content_type="application/json", body=json.dumps(body))
+        await route.fulfill(status=200, headers=headers, content_type="application/json", body=json.dumps(body))
     elif url.endswith(".xsl"):
-        route.fulfill(status=200, headers=headers, content_type="application/xml", body=MOCK_XSL)
+        await route.fulfill(status=200, headers=headers, content_type="application/xml", body=MOCK_XSL)
     elif url.endswith(".kif"):
-        route.fulfill(status=200, headers=headers, content_type="text/plain", body="(role xplayer) (role oplayer)")
+        await route.fulfill(status=200, headers=headers, content_type="text/plain", body="(role xplayer) (role oplayer)")
     elif "/api/status" in url or "/api/players" in url or "/api/games" in url or "/api/matches" in url:
         payload = {"status": "ok", "activeMatches": 0, "players": [], "games": list(MOCK_METADATA.values()), "matches": []}
-        route.fulfill(status=200, headers=headers, content_type="application/json", body=json.dumps(payload))
+        await route.fulfill(status=200, headers=headers, content_type="application/json", body=json.dumps(payload))
     else:
-        route.fulfill(status=200, headers=headers, content_type="application/json", body="{}")
+        await route.fulfill(status=200, headers=headers, content_type="application/json", body="{}")
 
 
-def check_box_in_viewport(page: Page, selector: str, vw: int, label: str) -> List[str]:
-    info = page.evaluate(
+async def check_box_in_viewport(page: Page, selector: str, vw: int, label: str) -> List[str]:
+    info = await page.evaluate(
         """(sel) => {
             const el = document.querySelector(sel);
             if (!el) return null;
@@ -340,224 +355,302 @@ def check_box_in_viewport(page: Page, selector: str, vw: int, label: str) -> Lis
     return errs
 
 
-def run_checks() -> int:
+async def check_viewport(
+    context: BrowserContext,
+    viewport: Tuple[str, int, int, bool],
+    servers: Dict[str, Tuple[ReuseTCPServer, int]],
+    selected_apps: Sequence[str],
+) -> Tuple[int, List[str], List[str]]:
+    vp_name, vw, vh, is_mobile = viewport
+    page = await context.new_page()
+    await page.set_viewport_size({"width": vw, "height": vh})
+    console_errors: List[str] = []
+    page.on("pageerror", lambda err: console_errors.append(str(err)))
+    page.on(
+        "console",
+        lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+    )
+
+    total = 0
+    failures: List[str] = []
+    lines: List[str] = []
+
+    try:
+        for app_name in selected_apps:
+            cfg = APPS[app_name]
+            _, port = servers[app_name]
+            for route in cfg["routes"]:
+                console_errors.clear()
+                label = f"{app_name}{route}@{vp_name}({vw}x{vh})"
+                total += 1
+                route_errs: List[str] = []
+                rt0 = time.monotonic()
+
+                await page.goto(f"http://127.0.0.1:{port}{route}", wait_until="domcontentloaded")
+                await page.locator("header.ggp-header").wait_for(state="visible", timeout=5000)
+
+                ready_spec = ROUTE_READY_SELECTORS.get((app_name, route))
+                if ready_spec is not None:
+                    selector, nth_idx = ready_spec
+                    try:
+                        await page.locator(selector).nth(nth_idx).wait_for(state="visible", timeout=5000)
+                    except Exception:
+                        pass
+
+                metrics = await page.evaluate(
+                    """() => {
+                        const header = document.querySelector('header.ggp-header');
+                        const hr = header ? header.getBoundingClientRect() : { height: 0 };
+                        return {
+                            scrollWidth: document.documentElement.scrollWidth,
+                            innerWidth: window.innerWidth,
+                            headerHeight: hr.height,
+                            isWide: header ? header.classList.contains('is-wide') : false,
+                        };
+                    }"""
+                )
+
+                if console_errors:
+                    route_errs.append(f"console/page errors: {console_errors}")
+                if metrics["scrollWidth"] > metrics["innerWidth"] + 1:
+                    route_errs.append(
+                        f"horizontal overflow: scrollWidth={metrics['scrollWidth']} > innerWidth={metrics['innerWidth']}"
+                    )
+                max_h = 68 if is_mobile else 76
+                if metrics["headerHeight"] > max_h:
+                    route_errs.append(
+                        f"header too tall (multi-row?): {metrics['headerHeight']:.1f}px > {max_h}px"
+                    )
+
+                if is_mobile:
+                    if metrics["isWide"]:
+                        route_errs.append("expected collapsed mobile header (.is-wide should be absent)")
+                    # Open and verify popover navigation menu stays on-screen
+                    await page.click(".ggp-menu-btn")
+                    try:
+                        await page.locator(".ggp-nav-list").wait_for(state="visible", timeout=3000)
+                    except Exception:
+                        pass
+                    route_errs.extend(await check_box_in_viewport(page, ".ggp-nav-list", vw, f"{label} menu"))
+                    await page.keyboard.press("Escape")
+
+                    # Open and verify full-screen mobile search sheet
+                    await page.click(".ggp-omni-mobile-trigger")
+                    try:
+                        await page.locator(".ggp-omni-sheet").wait_for(state="visible", timeout=3000)
+                    except Exception:
+                        pass
+                    route_errs.extend(await check_box_in_viewport(page, ".ggp-omni-sheet", vw, f"{label} sheet"))
+                    font_px = await page.evaluate(
+                        """() => {
+                            const inp = document.querySelector('.ggp-omni-sheet-input');
+                            return inp ? parseFloat(getComputedStyle(inp).fontSize) : 0;
+                        }"""
+                    )
+                    if font_px < 16:
+                        route_errs.append(f"mobile search font too small ({font_px}px < 16px)")
+                    await page.fill(".ggp-omni-sheet-input", "ticTacToe")
+                    try:
+                        await page.locator(".ggp-omni-sheet .ggp-omni-item").first.wait_for(state="visible", timeout=3000)
+                    except Exception:
+                        pass
+                    if await page.locator(".ggp-omni-sheet .ggp-omni-item").count() == 0:
+                        route_errs.append("mobile search returned 0 items for 'ticTacToe'")
+                    route_errs.extend(await check_box_in_viewport(page, ".ggp-omni-sheet .ggp-omni-item", vw, f"{label} result"))
+                    await page.click(".ggp-omni-sheet-close")
+
+                    if vp_name == "mobile" and app_name == "website" and route == "/kiosk/":
+                        try:
+                            await page.wait_for_function(
+                                """() => {
+                                    const f = document.querySelector('iframe.ggp-sandbox-iframe');
+                                    return f && f.getBoundingClientRect().height >= 260;
+                                }""",
+                                timeout=5000,
+                            )
+                        except Exception:
+                            pass
+                        box = await page.evaluate(
+                            """() => {
+                                const f = document.querySelector('iframe.ggp-sandbox-iframe');
+                                if (!f) return null;
+                                const r = f.getBoundingClientRect();
+                                return { width: r.width, height: r.height };
+                            }"""
+                        )
+                        if not box or box["height"] < 260 or box["height"] > 385:
+                            route_errs.append(
+                                f"mobile kiosk board not proportionally square (box={box}, expected height 260..385px)"
+                            )
+                    if app_name == "repository" and route == "/":
+                        row_heights = await page.evaluate(
+                            """() => Array.from(document.querySelectorAll('.repo-compact-table tbody tr'))
+                                .map((tr) => tr.getBoundingClientRect().height)"""
+                        )
+                        if len(row_heights) < 3:
+                            route_errs.append(f"expected >=3 catalog rows on mobile repository, got {len(row_heights)}")
+                        elif max(row_heights) > 46:
+                            route_errs.append(
+                                f"mobile repository rows too tall (multi-line?): max={max(row_heights):.1f}px > 46px"
+                            )
+                    if app_name == "website" and route == "/view/tiltyard/matches/":
+                        row_info = await page.evaluate(
+                            """() => Array.from(document.querySelectorAll('.ggp-matches-table tbody tr'))
+                                .map((tr) => ({
+                                    height: tr.getBoundingClientRect().height,
+                                    playersText: (tr.querySelector('.ggp-match-mobile-players')?.textContent || '').trim(),
+                                    matchId: (tr.querySelector('.ggp-match-id')?.textContent || '').trim()
+                                }))"""
+                        )
+                        if len(row_info) < 3:
+                            route_errs.append(f"expected >=3 match rows on mobile matches page, got {len(row_info)}")
+                        elif max(r["height"] for r in row_info) > 58:
+                            route_errs.append(
+                                f"mobile matches rows too tall: max={max(r['height'] for r in row_info):.1f}px > 58px"
+                            )
+                        elif any(not r["playersText"] for r in row_info):
+                            route_errs.append("mobile matches rows missing visible players summary")
+                        elif any(not r["matchId"].startswith("#") or len(r["matchId"]) < 7 for r in row_info):
+                            route_errs.append(f"mobile matches rows missing short #id tag: {row_info}")
+                    elif app_name == "website" and route == "/view/tiltyard/live/":
+                        row_info = await page.evaluate(
+                            """() => Array.from(document.querySelectorAll('.ggp-live-table tbody tr'))
+                                .map((tr) => ({
+                                    height: tr.getBoundingClientRect().height,
+                                    matchId: (tr.querySelector('.ggp-match-id')?.textContent || '').trim()
+                                }))"""
+                        )
+                        if len(row_info) < 2:
+                            route_errs.append(f"expected >=2 live rows on mobile live page, got {len(row_info)}")
+                        elif max(r["height"] for r in row_info) > 64:
+                            route_errs.append(
+                                f"mobile live rows too tall: max={max(r['height'] for r in row_info):.1f}px > 64px"
+                            )
+                        elif any(not r["matchId"].startswith("#") for r in row_info):
+                            route_errs.append(f"mobile live rows missing short #id tag: {row_info}")
+                    elif app_name == "website" and route == "/view/tiltyard/players/":
+                        row_heights = await page.evaluate(
+                            """() => Array.from(document.querySelectorAll('.ggp-players-table tbody tr'))
+                                .map((tr) => tr.getBoundingClientRect().height)"""
+                        )
+                        if len(row_heights) < 3:
+                            route_errs.append(f"expected >=3 player rows on mobile players page, got {len(row_heights)}")
+                        elif max(row_heights) > 58:
+                            route_errs.append(
+                                f"mobile players rows too tall: max={max(row_heights):.1f}px > 58px"
+                            )
+                    elif app_name == "website" and route == "/view/tiltyard/games/":
+                        row_heights = await page.evaluate(
+                            """() => Array.from(document.querySelectorAll('.ggp-observed-games-table tbody tr'))
+                                .map((tr) => tr.getBoundingClientRect().height)"""
+                        )
+                        if len(row_heights) < 3:
+                            route_errs.append(f"expected >=3 game rows on mobile games page, got {len(row_heights)}")
+                        elif max(row_heights) > 48:
+                            route_errs.append(
+                                f"mobile games rows too tall: max={max(row_heights):.1f}px > 48px"
+                            )
+                elif vp_name == "desktop":
+                    if not metrics["isWide"]:
+                        route_errs.append("expected inline desktop header (.is-wide)")
+                    if app_name == "website" and route == "/":
+                        # Verify Docs dropdown opens and stays inside viewport
+                        await page.click(".ggp-nav-dropdown-trigger")
+                        try:
+                            await page.locator(".ggp-nav-dropdown-list").wait_for(state="visible", timeout=3000)
+                        except Exception:
+                            pass
+                        route_errs.extend(await check_box_in_viewport(page, ".ggp-nav-dropdown-list", vw, f"{label} docs dropdown"))
+                        await page.keyboard.press("Escape")
+
+                        # Verify '/' shortcut focuses header search without leaking '/'
+                        await page.click("h1")
+                        await page.keyboard.press("/")
+                        try:
+                            await page.wait_for_function(
+                                "() => document.activeElement === document.querySelector('.ggp-omni--header .ggp-omni-input')",
+                                timeout=2000,
+                            )
+                        except Exception:
+                            pass
+                        focused_val = await page.evaluate(
+                            """() => {
+                                const el = document.querySelector('.ggp-omni--header .ggp-omni-input');
+                                return { focused: document.activeElement === el, value: el ? el.value : null };
+                            }"""
+                        )
+                        if not focused_val["focused"] or focused_val["value"] != "":
+                            route_errs.append(f"'/' shortcut bug: {focused_val}")
+                        await page.keyboard.type("ticTacToe")
+                        try:
+                            await page.locator(".ggp-omni-dropdown--header").wait_for(state="visible", timeout=3000)
+                        except Exception:
+                            pass
+                        route_errs.extend(await check_box_in_viewport(page, ".ggp-omni-dropdown--header", vw, f"{label} dropdown"))
+                        await page.keyboard.press("Escape")
+                    elif app_name == "website" and route == "/kiosk/":
+                        try:
+                            await page.wait_for_function(
+                                """() => {
+                                    const f = document.querySelector('iframe.ggp-sandbox-iframe');
+                                    return f && f.getBoundingClientRect().height >= 400;
+                                }""",
+                                timeout=5000,
+                            )
+                        except Exception:
+                            pass
+                        iframe_h = await page.evaluate(
+                            """() => {
+                                const f = document.querySelector('iframe.ggp-sandbox-iframe');
+                                return f ? f.getBoundingClientRect().height : 0;
+                            }"""
+                        )
+                        if iframe_h < 400:
+                            route_errs.append(f"desktop kiosk board iframe did not auto-resize (height={iframe_h:.1f}px < 400px)")
+
+                rdur = (time.monotonic() - rt0) * 1000
+                if route_errs:
+                    failures.append(f"[FAIL] {label}\n  - " + "\n  - ".join(route_errs))
+                    lines.append(f"  [FAIL] {label} ({rdur:.0f}ms)")
+                else:
+                    lines.append(f"  [PASS] {label} (header={metrics['headerHeight']:.0f}px, wide={metrics['isWide']}, {rdur:.0f}ms)")
+    finally:
+        await page.close()
+
+    return total, failures, lines
+
+
+async def run_checks(app_filter: str) -> int:
     t0 = time.monotonic()
     mimetypes.add_type("application/javascript", ".js")
+    selected_apps = list(APPS.keys()) if app_filter == "all" else [app_filter]
     servers: Dict[str, Tuple[ReuseTCPServer, int]] = {}
     failures: List[str] = []
     total_checks = 0
 
     try:
-        for app_name, cfg in APPS.items():
+        for app_name in selected_apps:
+            cfg = APPS[app_name]
             servers[app_name] = start_static_server(cfg["dist"], cfg["spa_prefixes"])
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=CHROME_PATH, args=["--no-sandbox"])
-            context = browser.new_context()
-            context.route("**/*", mock_external)
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                executable_path=CHROME_PATH,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            )
+            context = await browser.new_context()
+            await context.route("**/*", mock_external)
 
-            for vp_name, vw, vh, is_mobile in VIEWPORTS:
-                page = context.new_page()
-                page.set_viewport_size({"width": vw, "height": vh})
-                console_errors: List[str] = []
-                page.on("pageerror", lambda err: console_errors.append(str(err)))
-                page.on(
-                    "console",
-                    lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
-                )
+            results = await asyncio.gather(
+                *(check_viewport(context, vp, servers, selected_apps) for vp in VIEWPORTS)
+            )
+            await browser.close()
 
-                for app_name, cfg in APPS.items():
-                    _, port = servers[app_name]
-                    for route in cfg["routes"]:
-                        console_errors.clear()
-                        label = f"{app_name}{route}@{vp_name}({vw}x{vh})"
-                        total_checks += 1
-                        page.goto(f"http://127.0.0.1:{port}{route}", wait_until="networkidle")
-                        page.wait_for_timeout(120)
-
-                        metrics = page.evaluate(
-                            """() => {
-                                const header = document.querySelector('header.ggp-header');
-                                const hr = header ? header.getBoundingClientRect() : { height: 0 };
-                                return {
-                                    scrollWidth: document.documentElement.scrollWidth,
-                                    innerWidth: window.innerWidth,
-                                    headerHeight: hr.height,
-                                    isWide: header ? header.classList.contains('is-wide') : false,
-                                };
-                            }"""
-                        )
-
-                        route_errs: List[str] = []
-                        if console_errors:
-                            route_errs.append(f"console/page errors: {console_errors}")
-                        if metrics["scrollWidth"] > metrics["innerWidth"] + 1:
-                            route_errs.append(
-                                f"horizontal overflow: scrollWidth={metrics['scrollWidth']} > innerWidth={metrics['innerWidth']}"
-                            )
-                        max_h = 68 if is_mobile else 76
-                        if metrics["headerHeight"] > max_h:
-                            route_errs.append(
-                                f"header too tall (multi-row?): {metrics['headerHeight']:.1f}px > {max_h}px"
-                            )
-
-                        if is_mobile:
-                            if metrics["isWide"]:
-                                route_errs.append("expected collapsed mobile header (.is-wide should be absent)")
-                            # Open and verify popover navigation menu stays on-screen
-                            page.click(".ggp-menu-btn")
-                            page.wait_for_timeout(60)
-                            route_errs.extend(check_box_in_viewport(page, ".ggp-nav-list", vw, f"{label} menu"))
-                            page.keyboard.press("Escape")
-                            page.wait_for_timeout(40)
-
-                            # Open and verify full-screen mobile search sheet
-                            page.click(".ggp-omni-mobile-trigger")
-                            page.wait_for_timeout(80)
-                            route_errs.extend(check_box_in_viewport(page, ".ggp-omni-sheet", vw, f"{label} sheet"))
-                            font_px = page.evaluate(
-                                """() => {
-                                    const inp = document.querySelector('.ggp-omni-sheet-input');
-                                    return inp ? parseFloat(getComputedStyle(inp).fontSize) : 0;
-                                }"""
-                            )
-                            if font_px < 16:
-                                route_errs.append(f"mobile search font too small ({font_px}px < 16px)")
-                            page.fill(".ggp-omni-sheet-input", "ticTacToe")
-                            page.wait_for_timeout(120)
-                            if page.locator(".ggp-omni-sheet .ggp-omni-item").count() == 0:
-                                route_errs.append("mobile search returned 0 items for 'ticTacToe'")
-                            route_errs.extend(check_box_in_viewport(page, ".ggp-omni-sheet .ggp-omni-item", vw, f"{label} result"))
-                            page.click(".ggp-omni-sheet-close")
-                            page.wait_for_timeout(40)
-                            if vp_name == "mobile" and app_name == "website" and route == "/kiosk/":
-                                page.wait_for_timeout(300)
-                                box = page.evaluate(
-                                    """() => {
-                                        const f = document.querySelector('iframe.ggp-sandbox-iframe');
-                                        if (!f) return null;
-                                        const r = f.getBoundingClientRect();
-                                        return { width: r.width, height: r.height };
-                                    }"""
-                                )
-                                if not box or box["height"] < 260 or box["height"] > 385:
-                                    route_errs.append(
-                                        f"mobile kiosk board not proportionally square (box={box}, expected height 260..385px)"
-                                    )
-                            if app_name == "repository" and route == "/":
-                                row_heights = page.evaluate(
-                                    """() => Array.from(document.querySelectorAll('.repo-compact-table tbody tr'))
-                                        .map((tr) => tr.getBoundingClientRect().height)"""
-                                )
-                                if len(row_heights) < 3:
-                                    route_errs.append(f"expected >=3 catalog rows on mobile repository, got {len(row_heights)}")
-                                elif max(row_heights) > 46:
-                                    route_errs.append(
-                                        f"mobile repository rows too tall (multi-line?): max={max(row_heights):.1f}px > 46px"
-                                    )
-                            if app_name == "website" and route == "/view/tiltyard/matches/":
-                                row_info = page.evaluate(
-                                    """() => Array.from(document.querySelectorAll('.ggp-matches-table tbody tr'))
-                                        .map((tr) => ({
-                                            height: tr.getBoundingClientRect().height,
-                                            playersText: (tr.querySelector('.ggp-match-mobile-players')?.textContent || '').trim(),
-                                            matchId: (tr.querySelector('.ggp-match-id')?.textContent || '').trim()
-                                        }))"""
-                                )
-                                if len(row_info) < 3:
-                                    route_errs.append(f"expected >=3 match rows on mobile matches page, got {len(row_info)}")
-                                elif max(r["height"] for r in row_info) > 58:
-                                    route_errs.append(
-                                        f"mobile matches rows too tall: max={max(r['height'] for r in row_info):.1f}px > 58px"
-                                    )
-                                elif any(not r["playersText"] for r in row_info):
-                                    route_errs.append("mobile matches rows missing visible players summary")
-                                elif any(not r["matchId"].startswith("#") or len(r["matchId"]) < 7 for r in row_info):
-                                    route_errs.append(f"mobile matches rows missing short #id tag: {row_info}")
-                            elif app_name == "website" and route == "/view/tiltyard/live/":
-                                row_info = page.evaluate(
-                                    """() => Array.from(document.querySelectorAll('.ggp-live-table tbody tr'))
-                                        .map((tr) => ({
-                                            height: tr.getBoundingClientRect().height,
-                                            matchId: (tr.querySelector('.ggp-match-id')?.textContent || '').trim()
-                                        }))"""
-                                )
-                                if len(row_info) < 2:
-                                    route_errs.append(f"expected >=2 live rows on mobile live page, got {len(row_info)}")
-                                elif max(r["height"] for r in row_info) > 64:
-                                    route_errs.append(
-                                        f"mobile live rows too tall: max={max(r['height'] for r in row_info):.1f}px > 64px"
-                                    )
-                                elif any(not r["matchId"].startswith("#") for r in row_info):
-                                    route_errs.append(f"mobile live rows missing short #id tag: {row_info}")
-                            elif app_name == "website" and route == "/view/tiltyard/players/":
-                                row_heights = page.evaluate(
-                                    """() => Array.from(document.querySelectorAll('.ggp-players-table tbody tr'))
-                                        .map((tr) => tr.getBoundingClientRect().height)"""
-                                )
-                                if len(row_heights) < 3:
-                                    route_errs.append(f"expected >=3 player rows on mobile players page, got {len(row_heights)}")
-                                elif max(row_heights) > 58:
-                                    route_errs.append(
-                                        f"mobile players rows too tall: max={max(row_heights):.1f}px > 58px"
-                                    )
-                            elif app_name == "website" and route == "/view/tiltyard/games/":
-                                row_heights = page.evaluate(
-                                    """() => Array.from(document.querySelectorAll('.ggp-observed-games-table tbody tr'))
-                                        .map((tr) => tr.getBoundingClientRect().height)"""
-                                )
-                                if len(row_heights) < 3:
-                                    route_errs.append(f"expected >=3 game rows on mobile games page, got {len(row_heights)}")
-                                elif max(row_heights) > 48:
-                                    route_errs.append(
-                                        f"mobile games rows too tall: max={max(row_heights):.1f}px > 48px"
-                                    )
-                        elif vp_name == "desktop":
-                            if not metrics["isWide"]:
-                                route_errs.append("expected inline desktop header (.is-wide)")
-                            if app_name == "website" and route == "/":
-                                # Verify Docs dropdown opens and stays inside viewport
-                                page.click(".ggp-nav-dropdown-trigger")
-                                page.wait_for_timeout(80)
-                                route_errs.extend(check_box_in_viewport(page, ".ggp-nav-dropdown-list", vw, f"{label} docs dropdown"))
-                                page.keyboard.press("Escape")
-                                page.wait_for_timeout(40)
-
-                                # Verify '/' shortcut focuses header search without leaking '/'
-                                page.click("h1")
-                                page.keyboard.press("/")
-                                page.wait_for_timeout(80)
-                                focused_val = page.evaluate(
-                                    """() => {
-                                        const el = document.querySelector('.ggp-omni--header .ggp-omni-input');
-                                        return { focused: document.activeElement === el, value: el ? el.value : null };
-                                    }"""
-                                )
-                                if not focused_val["focused"] or focused_val["value"] != "":
-                                    route_errs.append(f"'/' shortcut bug: {focused_val}")
-                                page.keyboard.type("ticTacToe")
-                                page.wait_for_timeout(120)
-                                route_errs.extend(check_box_in_viewport(page, ".ggp-omni-dropdown--header", vw, f"{label} dropdown"))
-                                page.keyboard.press("Escape")
-                            elif app_name == "website" and route == "/kiosk/":
-                                page.wait_for_timeout(300)
-                                iframe_h = page.evaluate(
-                                    """() => {
-                                        const f = document.querySelector('iframe.ggp-sandbox-iframe');
-                                        return f ? f.getBoundingClientRect().height : 0;
-                                    }"""
-                                )
-                                if iframe_h < 400:
-                                    route_errs.append(f"desktop kiosk board iframe did not auto-resize (height={iframe_h:.1f}px < 400px)")
-
-                        if route_errs:
-                            failures.append(f"[FAIL] {label}\n  - " + "\n  - ".join(route_errs))
-                            print(f"  [FAIL] {label}")
-                        else:
-                            print(f"  [PASS] {label} (header={metrics['headerHeight']:.0f}px, wide={metrics['isWide']})")
-
-                page.close()
-            browser.close()
+        for count, vp_failures, vp_lines in results:
+            total_checks += count
+            failures.extend(vp_failures)
+            for line in vp_lines:
+                print(line)
     finally:
         for srv, _ in servers.values():
             srv.shutdown()
@@ -571,5 +664,17 @@ def run_checks() -> int:
     return 0
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Automated multi-viewport responsive check for GGP.org frontends.")
+    parser.add_argument(
+        "--app",
+        choices=("all", *APPS.keys()),
+        default="all",
+        help="Target frontend app to check (default: all).",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    raise SystemExit(run_checks())
+    args = parse_args()
+    raise SystemExit(asyncio.run(run_checks(args.app)))

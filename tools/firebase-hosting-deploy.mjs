@@ -2,23 +2,41 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
 const API_BASE = 'https://firebasehosting.googleapis.com/v1beta1';
+const CACHE_DIR = path.join(os.homedir(), '.cache', 'ggp');
 
 function parseArgs(argv) {
-  const args = {};
+  const args = { dryRun: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--project') args.project = argv[++i];
     else if (a === '--site') args.site = argv[++i];
     else if (a === '--dir') args.dir = argv[++i];
     else if (a === '--message') args.message = argv[++i];
+    else if (a === '--dry-run') args.dryRun = true;
     else if (a === '--help' || a === '-h') args.help = true;
     else throw new Error(`Unknown argument: ${a}`);
   }
   return args;
+}
+
+function readJsonSafe(filePath, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data));
+  fs.renameSync(tmp, filePath);
 }
 
 function walkFiles(rootDir, currentDir = rootDir, out = []) {
@@ -89,13 +107,20 @@ async function apiJson(url, { method = 'GET', token, project, body } = {}) {
   return text ? JSON.parse(text) : {};
 }
 
-async function uploadWithConcurrency(hashes, hashToGzip, uploadUrl, token, concurrency = 8) {
+async function uploadWithConcurrency(hashes, hashToPaths, hashToGzip, uploadUrl, token, concurrency = 8) {
   let idx = 0;
   async function worker() {
     while (idx < hashes.length) {
       const current = idx++;
       const hash = hashes[current];
-      const payload = hashToGzip.get(hash);
+      let payload = hashToGzip.get(hash);
+      if (!payload) {
+        const srcPath = hashToPaths.get(hash);
+        if (!srcPath) {
+          throw new Error(`Missing source file for required hash ${hash}`);
+        }
+        payload = zlib.gzipSync(fs.readFileSync(srcPath), { level: 6 });
+      }
       const res = await fetch(`${uploadUrl}/${hash}`, {
         method: 'POST',
         headers: {
@@ -117,7 +142,7 @@ async function uploadWithConcurrency(hashes, hashToGzip, uploadUrl, token, concu
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help || !args.project || !args.dir) {
-    console.error('Usage: firebase-hosting-deploy.mjs --project <projectId> [--site <siteId>] --dir <repoDir> [--message <msg>]');
+    console.error('Usage: firebase-hosting-deploy.mjs --project <projectId> [--site <siteId>] --dir <repoDir> [--message <msg>] [--dry-run]');
     process.exit(args.help ? 0 : 1);
   }
 
@@ -140,16 +165,37 @@ async function main() {
     throw new Error(`Hosting public directory does not exist: ${publicDir}`);
   }
 
+  const cachePath = path.join(CACHE_DIR, `hosting-hashes-${site}.json`);
+  const prevCache = readJsonSafe(cachePath, {});
+  const nextCache = {};
+
   const entries = walkFiles(publicDir);
   const files = {};
+  const hashToPaths = new Map();
   const hashToGzip = new Map();
+  let cacheHits = 0;
+  let rehashed = 0;
+
   for (const { urlPath, fullPath } of entries) {
-    const raw = fs.readFileSync(fullPath);
-    const gz = zlib.gzipSync(raw, { level: 6 });
-    const hash = createHash('sha256').update(gz).digest('hex');
+    const stat = fs.statSync(fullPath);
+    const cached = prevCache[urlPath];
+    let hash;
+    if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs && typeof cached.gzSha256 === 'string') {
+      hash = cached.gzSha256;
+      cacheHits++;
+    } else {
+      const raw = fs.readFileSync(fullPath);
+      const gz = zlib.gzipSync(raw, { level: 6 });
+      hash = createHash('sha256').update(gz).digest('hex');
+      if (!hashToGzip.has(hash)) {
+        hashToGzip.set(hash, gz);
+      }
+      rehashed++;
+    }
     files[urlPath] = hash;
-    if (!hashToGzip.has(hash)) {
-      hashToGzip.set(hash, gz);
+    nextCache[urlPath] = { size: stat.size, mtimeMs: stat.mtimeMs, gzSha256: hash };
+    if (!hashToPaths.has(hash)) {
+      hashToPaths.set(hash, fullPath);
     }
   }
 
@@ -175,9 +221,19 @@ async function main() {
     body: { files }
   });
 
+  writeJsonAtomic(cachePath, nextCache);
+
   const requiredHashes = populated.uploadRequiredHashes || [];
+  if (args.dryRun) {
+    const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+    console.log(
+      `[DRY-RUN] ${site}: ${entries.length} files (${cacheHits} cache hits, ${rehashed} gzipped), ${requiredHashes.length} would upload (${elapsed}s)`
+    );
+    return;
+  }
+
   if (requiredHashes.length > 0) {
-    await uploadWithConcurrency(requiredHashes, hashToGzip, populated.uploadUrl, token, 8);
+    await uploadWithConcurrency(requiredHashes, hashToPaths, hashToGzip, populated.uploadUrl, token, 8);
   }
 
   await apiJson(`${API_BASE}/${version.name}?update_mask=status`, {
@@ -199,7 +255,9 @@ async function main() {
   );
 
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
-  console.log(`Deployed ${site}: uploaded ${requiredHashes.length}/${entries.length} files in ${elapsed}s`);
+  console.log(
+    `Deployed ${site}: uploaded ${requiredHashes.length}/${entries.length} files (${cacheHits} hash cache hits) in ${elapsed}s`
+  );
 }
 
 main().catch((err) => {

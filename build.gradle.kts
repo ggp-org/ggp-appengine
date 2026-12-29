@@ -1,0 +1,104 @@
+plugins {
+    `java-library`
+    `maven-publish`
+}
+
+group = "org.ggp"
+version = "2.0.0"
+
+java {
+    toolchain {
+        languageVersion.set(JavaLanguageVersion.of(21))
+    }
+    withSourcesJar()
+}
+
+val arToken: String? = providers.gradleProperty("artifactRegistryToken")
+    .orElse(providers.environmentVariable("ARTIFACT_REGISTRY_TOKEN"))
+    .orNull
+    ?.takeIf { it.isNotBlank() }
+
+repositories {
+    mavenLocal()
+    if (arToken != null) {
+        maven {
+            name = "arGgpMaven"
+            url = uri("https://us-central1-maven.pkg.dev/ggp-database/ggp-maven")
+            credentials {
+                username = "oauth2accesstoken"
+                password = arToken
+            }
+        }
+        maven {
+            name = "arMavenCentralCache"
+            url = uri("https://us-central1-maven.pkg.dev/ggp-database/maven-central-cache")
+            credentials {
+                username = "oauth2accesstoken"
+                password = arToken
+            }
+        }
+    }
+    mavenCentral()
+}
+
+dependencies {
+    api(platform("com.google.cloud:libraries-bom:26.50.0"))
+    api("com.google.cloud:google-cloud-datastore")
+    api("com.google.cloud:google-cloud-storage")
+    api("com.google.cloud:google-cloud-secretmanager")
+    api("com.google.firebase:firebase-admin:9.4.2")
+    api("com.google.api-client:google-api-client:2.7.0")
+    api("org.ggp:ggp-base:1.0.0")
+    api("com.fasterxml.jackson.core:jackson-databind:2.18.2")
+    api("org.slf4j:slf4j-api:2.0.16")
+
+    testRuntimeOnly("ch.qos.logback:logback-classic:1.5.12")
+    testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.withType<JavaCompile>().configureEach {
+    options.encoding = "UTF-8"
+    options.release.set(21)
+    options.compilerArgs.addAll(listOf("-Xlint:deprecation", "-Xlint:unchecked"))
+}
+
+tasks.test {
+    useJUnitPlatform()
+    testLogging {
+        events("passed", "skipped", "failed")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("mavenJava") {
+            from(components["java"])
+            groupId = "org.ggp"
+            artifactId = "ggp-cloud-common"
+            version = project.version.toString()
+            pom {
+                name.set("GGP Cloud Common")
+                description.set("Shared Java 21 utilities for modernized GGP.org Google Cloud services")
+                url.set("https://github.com/ggp-org/ggp-appengine")
+            }
+        }
+    }
+    val arUrl = providers.gradleProperty("artifactRegistryUrl")
+        .orNull
+        ?.takeIf { it.isNotBlank() }
+        ?: if (arToken != null) "https://us-central1-maven.pkg.dev/ggp-database/ggp-maven" else null
+    if (arUrl != null && arToken != null) {
+        repositories {
+            maven {
+                name = "artifactRegistry"
+                url = uri(arUrl)
+                credentials {
+                    username = "oauth2accesstoken"
+                    password = arToken
+                }
+            }
+        }
+    }
+}

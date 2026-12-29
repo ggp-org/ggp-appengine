@@ -288,7 +288,28 @@ async def mock_external(route: Route) -> None:
         )
     elif "/games/metadata" in url:
         await route.fulfill(status=200, headers=headers, content_type="application/json", body=json.dumps(MOCK_METADATA))
-    elif "/query/filter," in url or "/query/filterActive," in url or "/api/search/matches" in url:
+    elif "/query/filterActive," in url:
+        now_ms = int(time.time() * 1000)
+        matches = [
+            {
+                "matchURL": "https://matches.ggp.org/matches/deadbeef1234/",
+                "matchId": "tiltyard.ticTacToe.123",
+                "gameMetaURL": "https://games.ggp.org/base/games/ticTacToe/v0/",
+                "playerNamesFromHost": ["Sancho", "Random"],
+                "moveCount": 4,
+                "isCompleted": False,
+                "isAborted": False,
+                "startTime": now_ms - 60_000,
+                "lastMoveAt": now_ms - 10_000,
+            }
+        ]
+        await route.fulfill(
+            status=200,
+            headers=headers,
+            content_type="application/json",
+            body=json.dumps({"queryCursor": "", "queryMatches": matches}),
+        )
+    elif "/query/filter," in url or "/api/search/matches" in url:
         matches = [
             {
                 "matchURL": "https://matches.ggp.org/matches/deadbeef1234/",

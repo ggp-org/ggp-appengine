@@ -250,6 +250,7 @@ function computeDepsHash(libsDir, thirdPartyJars, mainClass, hasStaticDir) {
   h.update(`BASE_IMAGE=${RUNTIME_BASE_IMAGE}\n`);
   h.update(`MAIN_CLASS=${mainClass}\n`);
   h.update(`HAS_STATIC=${hasStaticDir ? '1' : '0'}\n`);
+  h.update('JVM_FLAGS=v2-ram50-cc32\n');
   for (const jar of thirdPartyJars) {
     h.update(`${jar}:${sha256Hex(fs.readFileSync(path.join(libsDir, jar)))}\n`);
   }
@@ -289,7 +290,7 @@ COPY libs/ /app/libs/
 ENV PORT=8080
 ${staticEnv}EXPOSE 8080
 USER ggp
-ENTRYPOINT ["java", "-Djava.awt.headless=true", "-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=75.0", "-cp", "/app/app.jar:/app/app-libs/*:/app/libs/*", "${args.mainClass}"]
+ENTRYPOINT ["java", "-Djava.awt.headless=true", "-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=50.0", "-XX:ReservedCodeCacheSize=32m", "-cp", "/app/app.jar:/app/app-libs/*:/app/libs/*", "${args.mainClass}"]
 `;
   entries.push({ path: 'Dockerfile', content: Buffer.from(dockerfile, 'utf8'), mode: 0o644 });
 

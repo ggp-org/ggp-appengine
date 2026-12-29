@@ -288,7 +288,7 @@ async def mock_external(route: Route) -> None:
         )
     elif "/games/metadata" in url:
         await route.fulfill(status=200, headers=headers, content_type="application/json", body=json.dumps(MOCK_METADATA))
-    elif "/query/filter," in url or "/api/search/matches" in url:
+    elif "/query/filter," in url or "/query/filterActive," in url or "/api/search/matches" in url:
         matches = [
             {
                 "matchURL": "https://matches.ggp.org/matches/deadbeef1234/",

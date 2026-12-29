@@ -1,0 +1,33 @@
+# Publishes unmodified org.ggp:ggp-base:1.0.0 to Google Cloud Artifact Registry
+# (projects/ggp-database/locations/us-central1/repositories/ggp-maven)
+# using Cloud Build's native short-lived access token.
+steps:
+  - name: "gcr.io/cloud-builders/git"
+    id: "clone-ggp-base"
+    entrypoint: "bash"
+    args:
+      - "-euo"
+      - "pipefail"
+      - "-c"
+      - |
+        PINNED_SHA="44db132b5f1aa8467b1b990914e2e3c64ecbd87b"
+        git clone --depth 1 https://github.com/ggp-org/ggp-base.git /workspace/ggp-base-src
+        ACTUAL_SHA="$$(git -C /workspace/ggp-base-src rev-parse HEAD)"
+        if [ "$$ACTUAL_SHA" != "$$PINNED_SHA" ]; then
+          git -C /workspace/ggp-base-src fetch --depth 1 origin "$$PINNED_SHA"
+          git -C /workspace/ggp-base-src checkout "$$PINNED_SHA"
+        fi
+
+  - name: "gradle:8.8-jdk21"
+    id: "publish-ggp-base"
+    entrypoint: "bash"
+    args:
+      - "-euo"
+      - "pipefail"
+      - "-c"
+      - |
+        TOKEN="$$(curl -sf -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')"
+        ARTIFACT_REGISTRY_TOKEN="$$TOKEN" gradle -p /workspace -PggpBaseSrcDir=/workspace/ggp-base-src publish --no-daemon
+
+options:
+  logging: CLOUD_LOGGING_ONLY

@@ -1,0 +1,664 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GGP_ROOT="$(cd "$TOOLS_DIR/../.." && pwd)"
+BUILD_PROJECT="ggp-database"
+IMAGE_REPO="us-central1-docker.pkg.dev/ggp-database/ggp-images"
+REGION="us-central1"
+RUNTIME_BASE_IMAGE="eclipse-temurin:21-jre-noble"
+M2_GGP_BASE_DIR="$HOME/.m2/repository/org/ggp/ggp-base/1.0.0"
+
+ALL_JAVA_SERVICES=(ggp-database ggp-repository ggp-spectator ggp-tiltyard ggp-webplayer)
+ALL_JAVA_MODULES=(ggp-appengine "${ALL_JAVA_SERVICES[@]}")
+
+usage() {
+  cat <<'EOF'
+Usage: ggp <command> [args]
+
+Commands:
+  bootstrap                                  Cache ggp-base in ~/.m2, tune Gradle daemon, publish ggp-cloud-common locally
+  test [all|ui|java|<service>]               Run tests in parallel with per-suite timing
+  build [all|ui|java|<service>]              Build UI bundles and/or thin-JAR Java runtimes
+  check                                      Run secret scan, UI copy audit, responsive check, and all tests in parallel
+  check-responsive                           Run headless Chrome mobile/tablet/desktop layout checks across built UIs
+  deploy <target> [--ui-only] [--skip-tests] Fast deploy (website|tiltyard|repository|database|spectator|webplayer|all)
+
+Targets for deploy:
+  website     Direct Firebase Hosting REST deploy (~3-5s, no Cloud Build)
+  tiltyard    Cloud Run layered thin-JAR deploy (cached deps base image)
+  database    Cloud Run layered thin-JAR deploy (cached deps base image)
+  repository  App Engine Gen 2 thin-JAR deploy (incremental SHA-1 upload)
+  spectator   App Engine Gen 2 thin-JAR deploy (incremental SHA-1 upload)
+  webplayer   App Engine Gen 2 thin-JAR deploy (incremental SHA-1 upload)
+  all         Build/test everything, then deploy all services in parallel
+
+Examples:
+  ggp bootstrap
+  ggp check
+  ggp deploy website
+  ggp deploy tiltyard --ui-only --skip-tests
+  ggp deploy repository
+EOF
+}
+
+now_ms() {
+  date +%s%3N
+}
+
+fmt_dur() {
+  local ms="$1"
+  awk "BEGIN { printf \"%.1fs\", $ms / 1000 }"
+}
+
+service_dir_name() {
+  case "$1" in
+    appengine|ggp-appengine) echo "ggp-appengine" ;;
+    database|ggp-database) echo "ggp-database" ;;
+    repository|ggp-repository) echo "ggp-repository" ;;
+    spectator|ggp-spectator) echo "ggp-spectator" ;;
+    tiltyard|ggp-tiltyard) echo "ggp-tiltyard" ;;
+    webplayer|ggp-webplayer) echo "ggp-webplayer" ;;
+    website|ggp-website) echo "ggp-website" ;;
+    *) echo "" ;;
+  esac
+}
+
+service_main_class() {
+  case "$1" in
+    ggp-database) echo "org.ggp.database.DatabaseServer" ;;
+    ggp-tiltyard) echo "org.ggp.tiltyard.TiltyardServer" ;;
+    ggp-repository) echo "org.ggp.repository.RepositoryServer" ;;
+    ggp-spectator) echo "org.ggp.spectator.SpectatorServer" ;;
+    ggp-webplayer) echo "org.ggp.webplayer.WebPlayerServer" ;;
+  esac
+}
+
+service_gcp_project() {
+  case "$1" in
+    ggp-website) echo "ggp-website-hrd" ;;
+    ggp-database) echo "ggp-database" ;;
+    ggp-tiltyard) echo "ggp-apollo-hrd" ;;
+    ggp-repository) echo "ggp-repository-hrd" ;;
+    ggp-spectator) echo "ggp-spectator-hrd" ;;
+    ggp-webplayer) echo "ggp-webplayer-hrd" ;;
+  esac
+}
+
+ensure_gradle_props() {
+  local props_file="$HOME/.gradle/gradle.properties"
+  mkdir -p "$HOME/.gradle"
+  touch "$props_file"
+  local kv
+  for kv in \
+    "org.gradle.daemon=true" \
+    "org.gradle.parallel=true" \
+    "org.gradle.caching=true" \
+    "org.gradle.vfs.watch=true" \
+    "org.gradle.jvmargs=-Xmx2g -XX:+UseParallelGC"; do
+    local key="${kv%%=*}"
+    if grep -q "^${key}=" "$props_file"; then
+      sed -i "s|^${key}=.*|${kv}|" "$props_file"
+    else
+      echo "$kv" >> "$props_file"
+    fi
+  done
+}
+
+ensure_bootstrapped() {
+  if [ ! -f "$M2_GGP_BASE_DIR/ggp-base-1.0.0.jar" ] || [ ! -f "$HOME/.m2/repository/org/ggp/ggp-cloud-common/2.0.0/ggp-cloud-common-2.0.0.jar" ]; then
+    echo "Local Maven cache missing ggp-base or ggp-cloud-common; running bootstrap..."
+    cmd_bootstrap
+  fi
+}
+
+run_parallel_jobs() {
+  local log_dir
+  log_dir="$(mktemp -d /tmp/ggp-jobs.XXXXXX)"
+  local pids=()
+  local names=()
+  local status_files=()
+  local overall_start
+  overall_start="$(now_ms)"
+
+  # Arguments are pairs: "label" "command string"
+  while [ "$#" -gt 0 ]; do
+    local label="$1"
+    local cmd="$2"
+    shift 2
+    local slug
+    slug="$(echo "$label" | tr -c 'a-zA-Z0-9_-' '_')"
+    local logfile="$log_dir/${slug}.log"
+    local statfile="$log_dir/${slug}.status"
+    names+=("$label")
+    status_files+=("$statfile")
+    (
+      local t0 t1 rc=0
+      t0="$(now_ms)"
+      if bash -euo pipefail -c "$cmd" >"$logfile" 2>&1; then
+        rc=0
+      else
+        rc=$?
+      fi
+      t1="$(now_ms)"
+      echo "$rc $((t1 - t0)) $logfile" >"$statfile"
+    ) &
+    pids+=($!)
+  done
+
+  local failed=0
+  local i
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || true
+    read -r rc dur logfile <"${status_files[$i]}"
+    if [ "$rc" -eq 0 ]; then
+      printf "  [PASS] %-28s %6s\n" "${names[$i]}" "$(fmt_dur "$dur")"
+    else
+      printf "  [FAIL] %-28s %6s (exit %d)\n" "${names[$i]}" "$(fmt_dur "$dur")" "$rc"
+      failed=1
+    fi
+  done
+
+  local overall_end
+  overall_end="$(now_ms)"
+  printf "Total: %s\n" "$(fmt_dur "$((overall_end - overall_start))")"
+
+  if [ "$failed" -ne 0 ]; then
+    echo ""
+    echo "=== Failing job logs ==="
+    for i in "${!names[@]}"; do
+      read -r rc dur logfile <"${status_files[$i]}"
+      if [ "$rc" -ne 0 ]; then
+        echo "--- ${names[$i]} ---"
+        cat "$logfile"
+      fi
+    done
+    rm -rf "$log_dir"
+    return 1
+  fi
+  rm -rf "$log_dir"
+}
+
+cmd_bootstrap() {
+  local t0
+  t0="$(now_ms)"
+  echo "==> Bootstrapping local Java/Gradle environment"
+  mkdir -p "$M2_GGP_BASE_DIR"
+
+  echo "  Downloading org.ggp:ggp-base:1.0.0 from Artifact Registry..."
+  gcloud artifacts files download \
+    --project="$BUILD_PROJECT" \
+    --billing-project="$BUILD_PROJECT" \
+    --location="$REGION" \
+    --repository=ggp-maven \
+    --destination="$M2_GGP_BASE_DIR" \
+    --local-filename="ggp-base-1.0.0.jar" \
+    --allow-overwrite \
+    --quiet \
+    "org/ggp/ggp-base/1.0.0/ggp-base-1.0.0.jar"
+
+  gcloud artifacts files download \
+    --project="$BUILD_PROJECT" \
+    --billing-project="$BUILD_PROJECT" \
+    --location="$REGION" \
+    --repository=ggp-maven \
+    --destination="$M2_GGP_BASE_DIR" \
+    --local-filename="ggp-base-1.0.0.pom" \
+    --allow-overwrite \
+    --quiet \
+    "org/ggp/ggp-base/1.0.0/ggp-base-1.0.0.pom"
+
+  echo "  Configuring ~/.gradle/gradle.properties (daemon, parallel, caching, VFS watch)..."
+  ensure_gradle_props
+
+  echo "  Publishing org.ggp:ggp-cloud-common:2.0.0 to mavenLocal..."
+  gradle -p "$GGP_ROOT/ggp-appengine" publishToMavenLocal --quiet
+
+  echo "Bootstrap complete in $(fmt_dur "$(( $(now_ms) - t0 ))")"
+}
+
+cmd_test() {
+  local scope="${1:-all}"
+  local jobs=()
+
+  case "$scope" in
+    all)
+      ensure_bootstrapped
+      jobs+=(
+        "ui:@ggp/ui" "cd '$GGP_ROOT/ggp-website/packages/ggp-ui' && npm test"
+        "ui:ggp-website/web" "cd '$GGP_ROOT/ggp-website/web' && npm test"
+      )
+      for mod in "${ALL_JAVA_MODULES[@]}"; do
+        jobs+=("java:$mod" "gradle -p '$GGP_ROOT/$mod' test")
+      done
+      ;;
+    ui)
+      jobs+=(
+        "ui:@ggp/ui" "cd '$GGP_ROOT/ggp-website/packages/ggp-ui' && npm test"
+        "ui:ggp-website/web" "cd '$GGP_ROOT/ggp-website/web' && npm test"
+      )
+      ;;
+    java)
+      ensure_bootstrapped
+      for mod in "${ALL_JAVA_MODULES[@]}"; do
+        jobs+=("java:$mod" "gradle -p '$GGP_ROOT/$mod' test")
+      done
+      ;;
+    *)
+      local svc
+      svc="$(service_dir_name "$scope")"
+      if [ -z "$svc" ]; then
+        echo "Unknown test target: $scope" >&2
+        exit 1
+      fi
+      if [ "$svc" = "ggp-website" ]; then
+        jobs+=(
+          "ui:@ggp/ui" "cd '$GGP_ROOT/ggp-website/packages/ggp-ui' && npm test"
+          "ui:ggp-website/web" "cd '$GGP_ROOT/ggp-website/web' && npm test"
+        )
+      else
+        ensure_bootstrapped
+        jobs+=("java:$svc" "gradle -p '$GGP_ROOT/$svc' test")
+      fi
+      ;;
+  esac
+
+  echo "==> Running tests ($scope)"
+  run_parallel_jobs "${jobs[@]}"
+}
+
+sync_sandbox_assets() {
+  local src="$GGP_ROOT/ggp-website/packages/ggp-ui/public"
+  local dest
+  for dest in \
+    "$GGP_ROOT/ggp-website/web/public" \
+    "$GGP_ROOT/ggp-repository/ui/public" \
+    "$GGP_ROOT/ggp-tiltyard/ui/public"; do
+    mkdir -p "$dest"
+    cp "$src/ggp-sandbox.html" "$src/ggp-sandbox.js" "$dest/"
+  done
+}
+
+build_ui_all() {
+  echo "==> Building UI packages"
+  sync_sandbox_assets
+  local t0
+  t0="$(now_ms)"
+  (cd "$GGP_ROOT/ggp-website/packages/ggp-ui" && npm run build >/tmp/ggp-ui-build.log 2>&1) || {
+    cat /tmp/ggp-ui-build.log
+    rm -f /tmp/ggp-ui-build.log
+    return 1
+  }
+  rm -f /tmp/ggp-ui-build.log
+  printf "  [PASS] %-28s %6s\n" "ui:@ggp/ui" "$(fmt_dur "$(( $(now_ms) - t0 ))")"
+
+  run_parallel_jobs \
+    "ui:ggp-website/web" "cd '$GGP_ROOT/ggp-website/web' && npm run build" \
+    "ui:ggp-repository/ui" "cd '$GGP_ROOT/ggp-repository/ui' && npm run build" \
+    "ui:ggp-tiltyard/ui" "cd '$GGP_ROOT/ggp-tiltyard/ui' && npm run build"
+}
+
+build_ui_one() {
+  local svc="$1"
+  sync_sandbox_assets
+  local t0
+  t0="$(now_ms)"
+  (cd "$GGP_ROOT/ggp-website/packages/ggp-ui" && npm run build >/tmp/ggp-ui-build.log 2>&1) || {
+    cat /tmp/ggp-ui-build.log
+    rm -f /tmp/ggp-ui-build.log
+    return 1
+  }
+  rm -f /tmp/ggp-ui-build.log
+  printf "  [PASS] %-28s %6s\n" "ui:@ggp/ui" "$(fmt_dur "$(( $(now_ms) - t0 ))")"
+
+  local app_dir
+  case "$svc" in
+    ggp-website) app_dir="$GGP_ROOT/ggp-website/web" ;;
+    ggp-repository) app_dir="$GGP_ROOT/ggp-repository/ui" ;;
+    ggp-tiltyard) app_dir="$GGP_ROOT/ggp-tiltyard/ui" ;;
+    *) return 0 ;;
+  esac
+  t0="$(now_ms)"
+  (cd "$app_dir" && npm run build)
+  printf "  [PASS] %-28s %6s\n" "ui:${svc}" "$(fmt_dur "$(( $(now_ms) - t0 ))")"
+}
+
+cmd_build() {
+  local scope="${1:-all}"
+  local jobs=()
+
+  case "$scope" in
+    all)
+      ensure_bootstrapped
+      build_ui_all
+      echo "==> Publishing ggp-cloud-common & staging Java runtimes"
+      local t0
+      t0="$(now_ms)"
+      gradle -p "$GGP_ROOT/ggp-appengine" publishToMavenLocal --quiet
+      printf "  [PASS] %-28s %6s\n" "java:ggp-appengine" "$(fmt_dur "$(( $(now_ms) - t0 ))")"
+      for svc in "${ALL_JAVA_SERVICES[@]}"; do
+        jobs+=("java:$svc" "gradle -p '$GGP_ROOT/$svc' stageRuntime")
+      done
+      run_parallel_jobs "${jobs[@]}"
+      ;;
+    ui)
+      build_ui_all
+      ;;
+    java)
+      ensure_bootstrapped
+      echo "==> Publishing ggp-cloud-common & staging Java runtimes"
+      local t0
+      t0="$(now_ms)"
+      gradle -p "$GGP_ROOT/ggp-appengine" publishToMavenLocal --quiet
+      printf "  [PASS] %-28s %6s\n" "java:ggp-appengine" "$(fmt_dur "$(( $(now_ms) - t0 ))")"
+      for svc in "${ALL_JAVA_SERVICES[@]}"; do
+        jobs+=("java:$svc" "gradle -p '$GGP_ROOT/$svc' stageRuntime")
+      done
+      run_parallel_jobs "${jobs[@]}"
+      ;;
+    *)
+      local svc
+      svc="$(service_dir_name "$scope")"
+      if [ -z "$svc" ]; then
+        echo "Unknown build target: $scope" >&2
+        exit 1
+      fi
+      if [ "$svc" = "ggp-website" ]; then
+        build_ui_one "$svc"
+      elif [ "$svc" = "ggp-appengine" ]; then
+        ensure_bootstrapped
+        echo "==> Publishing ggp-cloud-common locally"
+        gradle -p "$GGP_ROOT/ggp-appengine" publishToMavenLocal
+      else
+        ensure_bootstrapped
+        if [ "$svc" = "ggp-repository" ] || [ "$svc" = "ggp-tiltyard" ]; then
+          build_ui_one "$svc"
+        fi
+        echo "==> Staging thin runtime for $svc"
+        gradle -p "$GGP_ROOT/$svc" stageRuntime
+      fi
+      ;;
+  esac
+}
+
+cmd_check_responsive() {
+  echo "==> Running automated multi-viewport responsive check"
+  python3 "$TOOLS_DIR/check-responsive.py"
+}
+
+cmd_check() {
+  ensure_bootstrapped
+  echo "==> Running full check (secrets + UI copy + responsive + all tests)"
+  local copy_cmd="if rg -n -i --glob '!*.test.*' --glob '!**/identitySdk.ts' 'google cloud|appengine|app engine|cloud run|cloud datastore|firebase|secret-manager|secret manager|apollo|bellerophon|games observed|retired.*email|⌘K|Ctrl-K' '$GGP_ROOT/ggp-website/web/src' '$GGP_ROOT/ggp-website/packages/ggp-ui/src' '$GGP_ROOT/ggp-repository/ui/src' '$GGP_ROOT/ggp-tiltyard/ui/src'; then exit 1; else echo 'UI copy audit clean'; fi"
+
+  local jobs=(
+    "audit:secrets" "'$TOOLS_DIR/check-secrets.sh'"
+    "audit:ui-copy" "$copy_cmd"
+    "audit:responsive" "python3 '$TOOLS_DIR/check-responsive.py'"
+    "ui:@ggp/ui" "cd '$GGP_ROOT/ggp-website/packages/ggp-ui' && npm test"
+    "ui:ggp-website/web" "cd '$GGP_ROOT/ggp-website/web' && npm test"
+  )
+  for mod in "${ALL_JAVA_MODULES[@]}"; do
+    jobs+=("java:$mod" "gradle -p '$GGP_ROOT/$mod' test")
+  done
+  run_parallel_jobs "${jobs[@]}"
+}
+
+compute_deps_hash() {
+  local libs_dir="$1"
+  (
+    cd "$libs_dir"
+    { echo "BASE_IMAGE=${RUNTIME_BASE_IMAGE}"; LC_ALL=C sha256sum *.jar | LC_ALL=C sort -k2; } | sha256sum | cut -c1-12
+  )
+}
+
+deploy_website() {
+  local skip_tests="$1"
+  local t0
+  t0="$(now_ms)"
+  if [ "$skip_tests" -eq 0 ]; then
+    cmd_test website
+  fi
+  build_ui_one ggp-website
+  echo "==> Deploying ggp-website via direct Firebase Hosting REST API"
+  node "$TOOLS_DIR/firebase-hosting-deploy.mjs" \
+    --project ggp-website-hrd \
+    --dir "$GGP_ROOT/ggp-website"
+  echo "ggp-website deploy total: $(fmt_dur "$(( $(now_ms) - t0 ))")"
+}
+
+deploy_cloud_run() {
+  local svc="$1"
+  local ui_only="$2"
+  local skip_tests="$3"
+  local proj main_class t0
+  proj="$(service_gcp_project "$svc")"
+  main_class="$(service_main_class "$svc")"
+  t0="$(now_ms)"
+
+  if [ "$svc" = "ggp-tiltyard" ]; then
+    build_ui_one ggp-tiltyard
+  fi
+
+  local runtime_dir="$GGP_ROOT/$svc/build/runtime"
+  if [ "$ui_only" -eq 1 ]; then
+    if [ ! -f "$runtime_dir/app.jar" ] || [ ! -d "$runtime_dir/libs" ]; then
+      echo "ERROR: --ui-only requires existing $runtime_dir/app.jar and libs/" >&2
+      exit 1
+    fi
+  else
+    ensure_bootstrapped
+    if [ "$skip_tests" -eq 0 ]; then
+      gradle -p "$GGP_ROOT/$svc" test stageRuntime
+    else
+      gradle -p "$GGP_ROOT/$svc" stageRuntime
+    fi
+  fi
+
+  local deps_hash deps_image app_image deps_stage="" stage_dir=""
+  trap 'rm -rf "${deps_stage:-}" "${stage_dir:-}"' RETURN
+  deps_hash="$(compute_deps_hash "$runtime_dir/libs")"
+  deps_image="$IMAGE_REPO/${svc}-deps:${deps_hash}"
+  app_image="$IMAGE_REPO/${svc}:2.0.0"
+
+  echo "==> Checking cached deps image: $deps_image"
+  local existing_tag
+  existing_tag="$(gcloud artifacts docker tags list "$IMAGE_REPO/${svc}-deps" \
+    --project="$BUILD_PROJECT" \
+    --billing-project="$BUILD_PROJECT" \
+    --limit=100 \
+    --quiet \
+    --format="value(tag.basename())" 2>/dev/null | grep -Fx "$deps_hash" || true)"
+
+  if [ -z "$existing_tag" ]; then
+    echo "==> Building cached deps base image ($deps_image)"
+    deps_stage="$(mktemp -d /tmp/ggp-deps.XXXXXX)"
+    cp -a "$runtime_dir/libs" "$deps_stage/libs"
+    cat >"$deps_stage/Dockerfile" <<EOF
+FROM ${RUNTIME_BASE_IMAGE}
+WORKDIR /app
+RUN groupadd -r ggp && useradd -r -g ggp ggp
+COPY libs/ /app/libs/
+ENV PORT=8080
+EXPOSE 8080
+USER ggp
+EOF
+    cat >"$deps_stage/cloudbuild.yaml" <<EOF
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args: ["build", "-t", "${deps_image}", "."]
+images:
+  - "${deps_image}"
+options:
+  logging: CLOUD_LOGGING_ONLY
+EOF
+    gcloud builds submit "$deps_stage" \
+      --config="$deps_stage/cloudbuild.yaml" \
+      --project="$BUILD_PROJECT" \
+      --billing-project="$BUILD_PROJECT" \
+      --quiet
+    rm -rf "$deps_stage"
+  else
+    echo "  Cache hit! Reusing $deps_image"
+  fi
+
+  stage_dir="$(mktemp -d /tmp/ggp-run.XXXXXX)"
+  cp "$runtime_dir/app.jar" "$stage_dir/app.jar"
+  if [ "$svc" = "ggp-tiltyard" ]; then
+    mkdir -p "$stage_dir/ui"
+    cp -a "$GGP_ROOT/ggp-tiltyard/ui/dist" "$stage_dir/ui/dist"
+    cat >"$stage_dir/Dockerfile" <<EOF
+FROM ${deps_image}
+COPY --chown=ggp:ggp app.jar /app/app.jar
+COPY --chown=ggp:ggp ui/dist /app/static
+ENV GGP_STATIC_DIR=/app/static
+ENTRYPOINT ["java", "-Djava.awt.headless=true", "-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=75.0", "-cp", "/app/app.jar:/app/libs/*", "${main_class}"]
+EOF
+  else
+    cat >"$stage_dir/Dockerfile" <<EOF
+FROM ${deps_image}
+COPY --chown=ggp:ggp app.jar /app/app.jar
+ENTRYPOINT ["java", "-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=75.0", "-cp", "/app/app.jar:/app/libs/*", "${main_class}"]
+EOF
+  fi
+  cat >"$stage_dir/cloudbuild.yaml" <<EOF
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args: ["build", "-t", "${app_image}", "."]
+images:
+  - "${app_image}"
+options:
+  logging: CLOUD_LOGGING_ONLY
+EOF
+
+  echo "==> Building thin app image ($app_image, upload size: $(du -sh "$stage_dir" | cut -f1))"
+  gcloud builds submit "$stage_dir" \
+    --config="$stage_dir/cloudbuild.yaml" \
+    --project="$BUILD_PROJECT" \
+    --billing-project="$BUILD_PROJECT" \
+    --quiet
+  rm -rf "$stage_dir"
+
+  echo "==> Deploying $svc to Cloud Run ($proj/$REGION)"
+  gcloud run deploy "$svc" \
+    --image="$app_image" \
+    --region="$REGION" \
+    --project="$proj" \
+    --billing-project="$proj" \
+    --quiet
+
+  echo "$svc deploy total: $(fmt_dur "$(( $(now_ms) - t0 ))")"
+}
+
+deploy_app_engine() {
+  local svc="$1"
+  local ui_only="$2"
+  local skip_tests="$3"
+  local proj t0
+  proj="$(service_gcp_project "$svc")"
+  t0="$(now_ms)"
+
+  if [ "$svc" = "ggp-repository" ]; then
+    build_ui_one ggp-repository
+  fi
+
+  local runtime_dir="$GGP_ROOT/$svc/build/runtime"
+  if [ "$ui_only" -eq 1 ]; then
+    if [ ! -f "$runtime_dir/app.jar" ] || [ ! -d "$runtime_dir/libs" ]; then
+      echo "ERROR: --ui-only requires existing $runtime_dir/app.jar and libs/" >&2
+      exit 1
+    fi
+  else
+    ensure_bootstrapped
+    if [ "$skip_tests" -eq 0 ]; then
+      gradle -p "$GGP_ROOT/$svc" test stageRuntime
+    else
+      gradle -p "$GGP_ROOT/$svc" stageRuntime
+    fi
+  fi
+
+  local stage_dir=""
+  trap 'rm -rf "${stage_dir:-}"' RETURN
+  stage_dir="$(mktemp -d /tmp/ggp-gae.XXXXXX)"
+  cp "$GGP_ROOT/$svc/app.yaml" "$stage_dir/app.yaml"
+  cp "$runtime_dir/app.jar" "$stage_dir/app.jar"
+  cp -a "$runtime_dir/libs" "$stage_dir/libs"
+  if [ "$svc" = "ggp-repository" ]; then
+    mkdir -p "$stage_dir/ui" "$stage_dir/war"
+    cp -a "$GGP_ROOT/ggp-repository/ui/dist" "$stage_dir/ui/dist"
+    cp -a "$GGP_ROOT/ggp-repository/war/root" "$stage_dir/war/root"
+    rm -rf "$stage_dir/war/root/disabled_games"
+  fi
+
+  echo "==> Deploying $svc to App Engine ($proj, version v2-java21)"
+  gcloud app deploy "$stage_dir/app.yaml" \
+    --version=v2-java21 \
+    --promote \
+    --project="$proj" \
+    --billing-project="$proj" \
+    --quiet
+  rm -rf "$stage_dir"
+
+  echo "$svc deploy total: $(fmt_dur "$(( $(now_ms) - t0 ))")"
+}
+
+cmd_deploy() {
+  if [ "$#" -lt 1 ]; then
+    echo "Usage: ggp deploy <website|tiltyard|repository|database|spectator|webplayer|all> [--ui-only] [--skip-tests]" >&2
+    exit 1
+  fi
+  local target="$1"
+  shift
+  local ui_only=0
+  local skip_tests=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --ui-only) ui_only=1 ;;
+      --skip-tests) skip_tests=1 ;;
+      *) echo "Unknown flag: $1" >&2; exit 1 ;;
+    esac
+    shift
+  done
+
+  if [ "$target" = "all" ]; then
+    if [ "$skip_tests" -eq 0 ]; then
+      cmd_test all
+    fi
+    cmd_build all
+    echo "==> Deploying all services in parallel"
+    run_parallel_jobs \
+      "deploy:website" "'$TOOLS_DIR/ggp' deploy website --skip-tests" \
+      "deploy:tiltyard" "'$TOOLS_DIR/ggp' deploy tiltyard --ui-only --skip-tests" \
+      "deploy:database" "'$TOOLS_DIR/ggp' deploy database --ui-only --skip-tests" \
+      "deploy:repository" "'$TOOLS_DIR/ggp' deploy repository --ui-only --skip-tests" \
+      "deploy:spectator" "'$TOOLS_DIR/ggp' deploy spectator --ui-only --skip-tests" \
+      "deploy:webplayer" "'$TOOLS_DIR/ggp' deploy webplayer --ui-only --skip-tests"
+    return 0
+  fi
+
+  local svc
+  svc="$(service_dir_name "$target")"
+  case "$svc" in
+    ggp-website) deploy_website "$skip_tests" ;;
+    ggp-tiltyard|ggp-database) deploy_cloud_run "$svc" "$ui_only" "$skip_tests" ;;
+    ggp-repository|ggp-spectator|ggp-webplayer) deploy_app_engine "$svc" "$ui_only" "$skip_tests" ;;
+    *) echo "Unknown deploy target: $target" >&2; exit 1 ;;
+  esac
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+  case "$cmd" in
+    bootstrap) cmd_bootstrap "$@" ;;
+    test) cmd_test "$@" ;;
+    build) cmd_build "$@" ;;
+    check) cmd_check "$@" ;;
+    check-responsive) cmd_check_responsive "$@" ;;
+    deploy) cmd_deploy "$@" ;;
+    help|-h|--help) usage ;;
+    *) echo "Unknown command: $cmd" >&2; usage >&2; exit 1 ;;
+  esac
+}
+
+main "$@"

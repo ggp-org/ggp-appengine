@@ -1,0 +1,6 @@
+.git/
+.gradle/
+build/
+tools/ggp-base-publisher/.gradle/
+ggp-appengine-common.jar
+libraries/

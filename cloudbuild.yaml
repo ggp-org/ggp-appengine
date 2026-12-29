@@ -1,0 +1,16 @@
+# Runs unit tests and publishes org.ggp:ggp-cloud-common:2.0.0 to
+# Google Cloud Artifact Registry (ggp-maven) using maven-central-cache.
+steps:
+  - name: "gradle:8.8-jdk21"
+    id: "test-and-publish"
+    entrypoint: "bash"
+    args:
+      - "-euo"
+      - "pipefail"
+      - "-c"
+      - |
+        TOKEN="$$(curl -sf -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')"
+        ARTIFACT_REGISTRY_TOKEN="$$TOKEN" gradle -p /workspace test publish --no-daemon
+
+options:
+  logging: CLOUD_LOGGING_ONLY

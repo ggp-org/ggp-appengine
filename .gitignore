@@ -1,1 +1,18 @@
 /bin
+
+# Secrets and local environment files
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*service-account*.json
+credentials*.json
+*secret*.json
+
+# Build outputs and tool caches
+.gradle/
+build/
+node_modules/
+dist/
+.firebase/

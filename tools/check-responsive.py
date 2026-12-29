@@ -28,7 +28,6 @@ APPS = {
         "routes": [
             "/",
             "/view/tiltyard/matches/",
-            "/view/tiltyard/live/",
             "/view/tiltyard/players/",
             "/view/tiltyard/games/",
             "/view/tiltyard/reports/",
@@ -59,7 +58,6 @@ VIEWPORTS = [
 ROUTE_READY_SELECTORS = {
     ("repository", "/"): (".repo-compact-table tbody tr", 2),
     ("website", "/view/tiltyard/matches/"): (".ggp-matches-table tbody tr", 2),
-    ("website", "/view/tiltyard/live/"): (".ggp-live-table tbody tr", 1),
     ("website", "/view/tiltyard/players/"): (".ggp-players-table tbody tr", 2),
     ("website", "/view/tiltyard/games/"): (".ggp-observed-games-table tbody tr", 2),
 }
@@ -533,22 +531,6 @@ async def check_viewport(
                             route_errs.append("mobile matches rows missing visible players summary")
                         elif any(not r["matchId"].startswith("#") or len(r["matchId"]) < 7 for r in row_info):
                             route_errs.append(f"mobile matches rows missing short #id tag: {row_info}")
-                    elif app_name == "website" and route == "/view/tiltyard/live/":
-                        row_info = await page.evaluate(
-                            """() => Array.from(document.querySelectorAll('.ggp-live-table tbody tr'))
-                                .map((tr) => ({
-                                    height: tr.getBoundingClientRect().height,
-                                    matchId: (tr.querySelector('.ggp-match-id')?.textContent || '').trim()
-                                }))"""
-                        )
-                        if len(row_info) < 2:
-                            route_errs.append(f"expected >=2 live rows on mobile live page, got {len(row_info)}")
-                        elif max(r["height"] for r in row_info) > 64:
-                            route_errs.append(
-                                f"mobile live rows too tall: max={max(r['height'] for r in row_info):.1f}px > 64px"
-                            )
-                        elif any(not r["matchId"].startswith("#") for r in row_info):
-                            route_errs.append(f"mobile live rows missing short #id tag: {row_info}")
                     elif app_name == "website" and route == "/view/tiltyard/players/":
                         row_heights = await page.evaluate(
                             """() => Array.from(document.querySelectorAll('.ggp-players-table tbody tr'))

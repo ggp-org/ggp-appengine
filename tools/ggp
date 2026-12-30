@@ -19,7 +19,8 @@ Commands:
   bootstrap                                  Cache ggp-base in ~/.m2, install UI deps, tune Gradle, publish ggp-cloud-common
   test [all|ui|java|<service>] [--force]     Run UI & single-daemon Java tests in parallel with per-suite timing
   build [all|ui|java|<service>] [--force]    Build cached UI bundles and/or thin-JAR Java runtimes
-  check [--fast] [--force]                   Run secret scan, UI copy audit, responsive audit (unless --fast), and all tests
+  check [--fast] [--force]                   Run secret scan, invariants, link audit, UI copy audit, responsive audit (unless --fast), and all tests
+  check-links [--external]                   Run offline internal/asset link audit (or live external URL check with --external)
   check-responsive [--app <name>]            Run concurrent async headless Chrome layout checks across built UIs
   deploy <target> [flags]                    Fast direct REST deploy (website|tiltyard|repository|database|spectator|webplayer|all)
 
@@ -606,6 +607,11 @@ cmd_build() {
   esac
 }
 
+cmd_check_links() {
+  echo "==> Running link audit"
+  node "$TOOLS_DIR/check-links.mjs" "$@"
+}
+
 cmd_check_responsive() {
   echo "==> Running automated multi-viewport responsive check"
   python3 "$TOOLS_DIR/check-responsive.py" "$@"
@@ -627,10 +633,10 @@ cmd_check() {
   if [ "$fast" -eq 1 ]; then
     ensure_ui_deps website
     build_ggp_ui "$force"
-    echo "==> Running fast check (secrets + UI copy + all unit tests)"
+    echo "==> Running fast check (secrets + invariants + links + UI copy + all unit tests)"
   else
     build_ui_all "$force"
-    echo "==> Running full check (secrets + UI copy + responsive + all tests)"
+    echo "==> Running full check (secrets + invariants + links + UI copy + responsive + all tests)"
   fi
 
   local copy_cmd="if rg -n -i --glob '!*.test.*' --glob '!**/identitySdk.ts' 'google cloud|appengine|app engine|cloud run|cloud datastore|firebase|secret-manager|secret manager|apollo|bellerophon|games observed|retired.*email|⌘K|Ctrl-K' '$GGP_ROOT/ggp-website/web/src' '$GGP_ROOT/ggp-website/packages/ggp-ui/src' '$GGP_ROOT/ggp-repository/ui/src' '$GGP_ROOT/ggp-tiltyard/ui/src'; then exit 1; else echo 'UI copy audit clean'; fi"
@@ -638,6 +644,7 @@ cmd_check() {
   local jobs=(
     "audit:secrets" "'$TOOLS_DIR/check-secrets.sh'"
     "audit:invariants" "'$TOOLS_DIR/check-invariants.sh'"
+    "audit:links" "node '$TOOLS_DIR/check-links.mjs'"
     "audit:ui-copy" "$copy_cmd"
   )
   if [ "$fast" -eq 0 ]; then
@@ -837,6 +844,7 @@ main() {
     test) cmd_test "$@" ;;
     build) cmd_build "$@" ;;
     check) cmd_check "$@" ;;
+    check-links) cmd_check_links "$@" ;;
     check-responsive) cmd_check_responsive "$@" ;;
     deploy) cmd_deploy "$@" ;;
     help|-h|--help) usage ;;

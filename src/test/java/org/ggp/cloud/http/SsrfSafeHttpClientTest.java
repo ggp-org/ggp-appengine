@@ -236,4 +236,43 @@ class SsrfSafeHttpClientTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void plainHttpPostUsesHttp11WithoutH2cUpgradeHeaders() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<String> seenUpgrade = new java.util.concurrent.atomic.AtomicReference<>("");
+        java.util.concurrent.atomic.AtomicReference<String> seenHttp2Settings = new java.util.concurrent.atomic.AtomicReference<>("");
+        java.util.concurrent.atomic.AtomicReference<String> seenContentType = new java.util.concurrent.atomic.AtomicReference<>("");
+        java.util.concurrent.atomic.AtomicReference<String> seenProtocol = new java.util.concurrent.atomic.AtomicReference<>("");
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            server.createContext("/bot", ex -> {
+                seenUpgrade.set(String.valueOf(ex.getRequestHeaders().getFirst("Upgrade")));
+                seenHttp2Settings.set(String.valueOf(ex.getRequestHeaders().getFirst("HTTP2-Settings")));
+                seenContentType.set(String.valueOf(ex.getRequestHeaders().getFirst("Content-Type")));
+                seenProtocol.set(ex.getProtocol());
+                ex.getRequestBody().readAllBytes();
+                byte[] body = "((name Bot)(status available))".getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(200, body.length);
+                ex.getResponseBody().write(body);
+                ex.close();
+            });
+            server.start();
+            int port = server.getAddress().getPort();
+
+            SsrfSafeHttpClient client = SsrfSafeHttpClient.forLoopbackTests(4096);
+            SsrfSafeHttpClient.HttpResult result = client.post(
+                URI.create("http://127.0.0.1:" + port + "/bot"),
+                "text/acl",
+                "( INFO )".getBytes(StandardCharsets.UTF_8),
+                java.util.Map.of("Accept", "text/delim")
+            );
+            org.junit.jupiter.api.Assertions.assertEquals(200, result.statusCode());
+            org.junit.jupiter.api.Assertions.assertEquals("HTTP/1.1", seenProtocol.get());
+            org.junit.jupiter.api.Assertions.assertEquals("null", seenUpgrade.get(), "Must not send h2c Upgrade header on plain HTTP");
+            org.junit.jupiter.api.Assertions.assertEquals("null", seenHttp2Settings.get(), "Must not send HTTP2-Settings header on plain HTTP");
+            org.junit.jupiter.api.Assertions.assertEquals("text/acl", seenContentType.get());
+        } finally {
+            server.stop(0);
+        }
+    }
 }

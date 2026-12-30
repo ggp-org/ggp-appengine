@@ -265,6 +265,10 @@ public final class SsrfSafeHttpClient {
                 remainingNanos = remainingOrTimeout(deadlineNanos, timedOut, effectiveTimeout);
                 HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(current)
                     .timeout(Duration.ofNanos(Math.max(1_000_000L, remainingNanos)));
+                if ("http".equalsIgnoreCase(current.getScheme())) {
+                    // Use HTTP/1.1 on plain HTTP so minimal socket-based GGP players never choke on h2c Upgrade headers.
+                    reqBuilder.version(HttpClient.Version.HTTP_1_1);
+                }
                 if ("POST".equals(currentMethod)) {
                     if (contentType != null && !contentType.isBlank()) {
                         reqBuilder.header("Content-Type", contentType);

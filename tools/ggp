@@ -637,6 +637,7 @@ cmd_check() {
 
   local jobs=(
     "audit:secrets" "'$TOOLS_DIR/check-secrets.sh'"
+    "audit:invariants" "'$TOOLS_DIR/check-invariants.sh'"
     "audit:ui-copy" "$copy_cmd"
   )
   if [ "$fast" -eq 0 ]; then

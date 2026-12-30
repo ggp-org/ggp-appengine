@@ -105,4 +105,135 @@ class SsrfSafeHttpClientTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void enforcesTotalDeadlineOnSlowDripResponseBody() throws Exception {
+        var exec = java.util.concurrent.Executors.newCachedThreadPool();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(exec);
+        try {
+            server.createContext("/drip", ex -> {
+                try {
+                    ex.getResponseHeaders().add("Content-Type", "text/plain");
+                    ex.sendResponseHeaders(200, 0);
+                    var os = ex.getResponseBody();
+                    os.write('a');
+                    os.flush();
+                    Thread.sleep(5_000L);
+                    os.write('b');
+                    os.flush();
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                } catch (IOException ignored) {
+                    // Client closed stream on deadline
+                } finally {
+                    ex.close();
+                }
+            });
+            server.start();
+            int port = server.getAddress().getPort();
+
+            SsrfSafeHttpClient client = SsrfSafeHttpClient.forLoopbackTests(512);
+            long t0 = System.nanoTime();
+            assertThrows(
+                java.net.http.HttpTimeoutException.class,
+                () -> client.post(
+                    URI.create("http://127.0.0.1:" + port + "/drip"),
+                    "text/plain",
+                    "play".getBytes(StandardCharsets.UTF_8),
+                    java.util.Map.of(),
+                    java.time.Duration.ofMillis(300)
+                )
+            );
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            org.junit.jupiter.api.Assertions.assertTrue(
+                elapsedMs < 1500L,
+                "Expected slow-drip timeout ~300ms, took " + elapsedMs + "ms"
+            );
+        } finally {
+            server.stop(0);
+            exec.shutdownNow();
+        }
+    }
+
+    @Test
+    void enforcesTotalDeadlineAcrossRedirects() throws Exception {
+        var exec = java.util.concurrent.Executors.newCachedThreadPool();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(exec);
+        try {
+            for (int i = 0; i < 3; i++) {
+                final int hop = i;
+                server.createContext("/r" + hop, ex -> {
+                    try {
+                        Thread.sleep(200L);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                    ex.getResponseHeaders().add("Location", hop < 2 ? "/r" + (hop + 1) : "/final");
+                    ex.sendResponseHeaders(302, -1);
+                    ex.close();
+                });
+            }
+            server.createContext("/final", ex -> {
+                byte[] body = "ok".getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(200, body.length);
+                ex.getResponseBody().write(body);
+                ex.close();
+            });
+            server.start();
+            int port = server.getAddress().getPort();
+
+            SsrfSafeHttpClient client = SsrfSafeHttpClient.forLoopbackTests(512);
+            long t0 = System.nanoTime();
+            assertThrows(
+                java.net.http.HttpTimeoutException.class,
+                () -> client.post(
+                    URI.create("http://127.0.0.1:" + port + "/r0"),
+                    "text/plain",
+                    "play".getBytes(StandardCharsets.UTF_8),
+                    java.util.Map.of(),
+                    java.time.Duration.ofMillis(350)
+                )
+            );
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            org.junit.jupiter.api.Assertions.assertTrue(
+                elapsedMs < 1500L,
+                "Expected redirect chain timeout ~350ms, took " + elapsedMs + "ms"
+            );
+        } finally {
+            server.stop(0);
+            exec.shutdownNow();
+        }
+    }
+
+    @Test
+    void enforcesPerRequestMaxResponseBytesOverride() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            server.createContext("/medium", ex -> {
+                byte[] body = "m".repeat(128).getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(200, body.length);
+                ex.getResponseBody().write(body);
+                ex.close();
+            });
+            server.start();
+            int port = server.getAddress().getPort();
+
+            SsrfSafeHttpClient client = SsrfSafeHttpClient.forLoopbackTests(512);
+            assertThrows(
+                IOException.class,
+                () -> client.post(
+                    URI.create("http://127.0.0.1:" + port + "/medium"),
+                    "text/plain",
+                    "play".getBytes(StandardCharsets.UTF_8),
+                    java.util.Map.of(),
+                    java.time.Duration.ofSeconds(2),
+                    32
+                )
+            );
+        } finally {
+            server.stop(0);
+        }
+    }
 }

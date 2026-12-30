@@ -65,4 +65,44 @@ class SsrfSafeHttpClientTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void enforcesPerRequestTimeoutOverride() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            server.createContext("/slow", ex -> {
+                try {
+                    Thread.sleep(1500L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                byte[] body = "late".getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(200, body.length);
+                ex.getResponseBody().write(body);
+                ex.close();
+            });
+            server.start();
+            int port = server.getAddress().getPort();
+
+            SsrfSafeHttpClient client = SsrfSafeHttpClient.forLoopbackTests(512);
+            long t0 = System.nanoTime();
+            assertThrows(
+                java.net.http.HttpTimeoutException.class,
+                () -> client.post(
+                    URI.create("http://127.0.0.1:" + port + "/slow"),
+                    "text/plain",
+                    "ping".getBytes(StandardCharsets.UTF_8),
+                    java.util.Map.of(),
+                    java.time.Duration.ofMillis(250)
+                )
+            );
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            org.junit.jupiter.api.Assertions.assertTrue(
+                elapsedMs < 1200L,
+                "Expected timeoutOverride ~250ms, took " + elapsedMs + "ms"
+            );
+        } finally {
+            server.stop(0);
+        }
+    }
 }

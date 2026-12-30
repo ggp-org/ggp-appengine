@@ -81,12 +81,22 @@ public final class SsrfSafeHttpClient {
     }
 
     public HttpResult get(URI uri, Map<String, String> headers) throws IOException, InterruptedException {
-        return sendWithRedirects("GET", uri, null, null, headers);
+        return sendWithRedirects("GET", uri, null, null, headers, null);
     }
 
     public HttpResult post(URI uri, String contentType, byte[] payload, Map<String, String> headers)
         throws IOException, InterruptedException {
-        return sendWithRedirects("POST", uri, contentType, payload, headers);
+        return sendWithRedirects("POST", uri, contentType, payload, headers, null);
+    }
+
+    public HttpResult post(
+        URI uri,
+        String contentType,
+        byte[] payload,
+        Map<String, String> headers,
+        Duration timeoutOverride
+    ) throws IOException, InterruptedException {
+        return sendWithRedirects("POST", uri, contentType, payload, headers, timeoutOverride);
     }
 
     public void validateTargetUri(URI uri) throws SsrfBlockedException {
@@ -188,15 +198,19 @@ public final class SsrfSafeHttpClient {
         URI initialUri,
         String contentType,
         byte[] payload,
-        Map<String, String> headers
+        Map<String, String> headers,
+        Duration timeoutOverride
     ) throws IOException, InterruptedException {
         URI current = initialUri;
         String currentMethod = method;
         byte[] currentPayload = payload;
+        Duration effectiveTimeout = (timeoutOverride != null && !timeoutOverride.isNegative() && !timeoutOverride.isZero())
+            ? timeoutOverride
+            : requestTimeout;
         for (int hops = 0; hops <= maxRedirects; hops++) {
             validateTargetUri(current);
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(current)
-                .timeout(requestTimeout);
+                .timeout(effectiveTimeout);
             if ("POST".equals(currentMethod)) {
                 if (contentType != null && !contentType.isBlank()) {
                     reqBuilder.header("Content-Type", contentType);

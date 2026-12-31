@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "org.ggp"
-version = "2.0.0"
+version = "2.1.0"
 
 java {
     toolchain {
@@ -19,7 +19,11 @@ val arToken: String? = providers.gradleProperty("artifactRegistryToken")
     ?.takeIf { it.isNotBlank() }
 
 repositories {
-    mavenLocal()
+    mavenLocal {
+        content {
+            includeGroup("org.ggp")
+        }
+    }
     val localArMirror = file("${System.getProperty("user.home")}/.cache/ggp/ar-m2-mirror")
     if (localArMirror.isDirectory) {
         maven {
@@ -49,18 +53,18 @@ repositories {
 }
 
 dependencies {
-    api(platform("com.google.cloud:libraries-bom:26.50.0"))
+    api(platform("com.google.cloud:libraries-bom:26.97.0"))
     api("com.google.cloud:google-cloud-datastore")
     api("com.google.cloud:google-cloud-storage")
     api("com.google.cloud:google-cloud-secretmanager")
-    api("com.google.firebase:firebase-admin:9.4.2")
-    api("com.google.api-client:google-api-client:2.7.0")
+    api("com.google.firebase:firebase-admin:9.12.0")
+    api("com.google.api-client:google-api-client:2.9.4")
     api("org.ggp:ggp-base:1.0.0")
-    api("com.fasterxml.jackson.core:jackson-databind:2.18.2")
-    api("org.slf4j:slf4j-api:2.0.16")
+    api("com.fasterxml.jackson.core:jackson-databind:2.19.4")
+    api("org.slf4j:slf4j-api:2.0.20")
 
-    testRuntimeOnly("ch.qos.logback:logback-classic:1.5.12")
-    testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
+    testRuntimeOnly("ch.qos.logback:logback-classic:1.5.38")
+    testImplementation("org.junit.jupiter:junit-jupiter:5.14.5")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 

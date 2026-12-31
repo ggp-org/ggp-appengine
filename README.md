@@ -1,6 +1,6 @@
 # ggp-appengine
 
-Shared Java 21 cloud utilities (`org.ggp:ggp-cloud-common:2.0.0`) and unified build, verification, and deployment tooling for the GGP.org services.
+Shared Java 21 cloud utilities (`org.ggp:ggp-cloud-common:2.1.0`) and unified build, verification, and deployment tooling for the GGP.org services.
 
 ## Contents
 

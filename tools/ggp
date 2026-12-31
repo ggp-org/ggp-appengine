@@ -349,7 +349,7 @@ cmd_bootstrap() {
   echo "  Syncing Maven mirror/ggp-base and UI dependencies in parallel..."
   run_parallel_jobs "${prep_jobs[@]}"
 
-  echo "  Publishing org.ggp:ggp-cloud-common:2.0.0 locally (single Gradle daemon)..."
+  echo "  Publishing org.ggp:ggp-cloud-common:2.1.0 locally (single Gradle daemon)..."
   local tg
   tg="$(now_ms)"
   gradle -p "$WORKSPACE_DIR" publishCommon --quiet

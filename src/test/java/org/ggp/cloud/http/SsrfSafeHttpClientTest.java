@@ -280,4 +280,74 @@ class SsrfSafeHttpClientTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void stripsSensitiveHeadersOnCrossOriginRedirect() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<String> seenAuth = new java.util.concurrent.atomic.AtomicReference<>("");
+        java.util.concurrent.atomic.AtomicReference<String> seenCookie = new java.util.concurrent.atomic.AtomicReference<>("");
+        java.util.concurrent.atomic.AtomicReference<String> seenCustom = new java.util.concurrent.atomic.AtomicReference<>("");
+        HttpServer target = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        HttpServer source = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            target.createContext("/dest", ex -> {
+                seenAuth.set(String.valueOf(ex.getRequestHeaders().getFirst("Authorization")));
+                seenCookie.set(String.valueOf(ex.getRequestHeaders().getFirst("Cookie")));
+                seenCustom.set(String.valueOf(ex.getRequestHeaders().getFirst("X-Trace")));
+                byte[] body = "ok".getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(200, body.length);
+                ex.getResponseBody().write(body);
+                ex.close();
+            });
+            target.start();
+            int targetPort = target.getAddress().getPort();
+
+            source.createContext("/start", ex -> {
+                ex.getResponseHeaders().add("Location", "http://127.0.0.1:" + targetPort + "/dest");
+                ex.sendResponseHeaders(302, -1);
+                ex.close();
+            });
+            source.start();
+            int sourcePort = source.getAddress().getPort();
+
+            SsrfSafeHttpClient client = SsrfSafeHttpClient.forLoopbackTests(4096);
+            SsrfSafeHttpClient.HttpResult result = client.get(
+                URI.create("http://127.0.0.1:" + sourcePort + "/start"),
+                java.util.Map.of(
+                    "Authorization", "Bearer secret",
+                    "Cookie", "session=xyz",
+                    "X-Trace", "keep-me"
+                )
+            );
+            assertEquals(200, result.statusCode());
+            assertEquals("null", seenAuth.get(), "Authorization must be stripped on cross-origin redirect");
+            assertEquals("null", seenCookie.get(), "Cookie must be stripped on cross-origin redirect");
+            assertEquals("keep-me", seenCustom.get(), "Non-sensitive headers may remain");
+        } finally {
+            source.stop(0);
+            target.stop(0);
+        }
+    }
+
+    @Test
+    void wrapsMalformedRedirectLocationInIoException() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            server.createContext("/bad", ex -> {
+                ex.getResponseHeaders().add("Location", "http://[::bad");
+                ex.sendResponseHeaders(302, -1);
+                ex.close();
+            });
+            server.start();
+            int port = server.getAddress().getPort();
+
+            SsrfSafeHttpClient client = SsrfSafeHttpClient.forLoopbackTests(4096);
+            IOException ex = assertThrows(
+                IOException.class,
+                () -> client.get(URI.create("http://127.0.0.1:" + port + "/bad"))
+            );
+            org.junit.jupiter.api.Assertions.assertTrue(ex.getMessage().contains("Malformed redirect Location"), ex.getMessage());
+        } finally {
+            server.stop(0);
+        }
+    }
 }

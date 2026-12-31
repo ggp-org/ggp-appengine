@@ -64,7 +64,7 @@ public final class OidcTokenVerifier {
                 return Optional.empty();
             }
             return Optional.of(new VerifiedPrincipal(email, payload.getSubject()));
-        } catch (GeneralSecurityException | IOException e) {
+        } catch (GeneralSecurityException | IOException | IllegalArgumentException e) {
             return Optional.empty();
         }
     }

@@ -1,4 +1,4 @@
-# Runs unit tests and publishes org.ggp:ggp-cloud-common:2.0.0 to
+# Runs unit tests and publishes org.ggp:ggp-cloud-common:2.1.0 to
 # Google Cloud Artifact Registry (ggp-maven) using maven-central-cache.
 steps:
   - name: "gradle:8.8-jdk21"

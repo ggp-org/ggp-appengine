@@ -60,11 +60,18 @@ function unquote(val) {
 
 function parseAppYaml(text) {
   const parsed = {
+    service: 'default',
     runtime: 'java21',
     instanceClass: 'F1',
+    serviceAccount: '',
     entrypoint: '',
     minInstances: 0,
     maxInstances: 3,
+    maxConcurrentRequests: null,
+    maxIdleInstances: null,
+    minPendingLatency: '',
+    targetCpuUtilization: null,
+    targetThroughputUtilization: null,
     envVariables: {}
   };
   let section = '';
@@ -78,8 +85,10 @@ function parseAppYaml(text) {
       if (idx === -1) continue;
       const key = trimmed.slice(0, idx).trim();
       const val = trimmed.slice(idx + 1).trim();
-      if (key === 'runtime') parsed.runtime = unquote(val);
+      if (key === 'service') parsed.service = unquote(val) || 'default';
+      else if (key === 'runtime') parsed.runtime = unquote(val);
       else if (key === 'instance_class') parsed.instanceClass = unquote(val);
+      else if (key === 'service_account') parsed.serviceAccount = unquote(val);
       else if (key === 'entrypoint') parsed.entrypoint = unquote(val);
       else if (key === 'automatic_scaling') section = 'automatic_scaling';
       else if (key === 'env_variables') section = 'env_variables';
@@ -90,7 +99,12 @@ function parseAppYaml(text) {
       const key = trimmed.slice(0, idx).trim();
       const val = unquote(trimmed.slice(idx + 1));
       if (key === 'min_instances') parsed.minInstances = Number.parseInt(val, 10) || 0;
-      if (key === 'max_instances') parsed.maxInstances = Number.parseInt(val, 10) || 3;
+      else if (key === 'max_instances') parsed.maxInstances = Number.parseInt(val, 10) || 3;
+      else if (key === 'max_concurrent_requests') parsed.maxConcurrentRequests = Number.parseInt(val, 10);
+      else if (key === 'max_idle_instances') parsed.maxIdleInstances = Number.parseInt(val, 10);
+      else if (key === 'min_pending_latency') parsed.minPendingLatency = val;
+      else if (key === 'target_cpu_utilization') parsed.targetCpuUtilization = Number.parseFloat(val);
+      else if (key === 'target_throughput_utilization') parsed.targetThroughputUtilization = Number.parseFloat(val);
     } else if (section === 'env_variables') {
       const idx = trimmed.indexOf(':');
       if (idx === -1) continue;
@@ -112,22 +126,34 @@ function getAccessToken() {
   return token;
 }
 
-async function apiJson(url, { method = 'GET', token, project, body } = {}) {
-  const headers = {
-    Authorization: `Bearer ${token}`,
-    'X-Goog-User-Project': project
-  };
-  const init = { method, headers };
-  if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-    init.body = JSON.stringify(body);
+async function apiJson(url, { method = 'GET', token, tokenRef, project, body, allow404 = false } = {}) {
+  let attempt = 0;
+  while (true) {
+    attempt++;
+    const activeToken = tokenRef ? tokenRef.value : token;
+    const headers = {
+      Authorization: `Bearer ${activeToken}`,
+      'X-Goog-User-Project': project
+    };
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    const res = await fetch(url, init);
+    if (allow404 && res.status === 404) {
+      return null;
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      if ((res.status === 401 || res.status === 403) && attempt === 1 && tokenRef) {
+        tokenRef.value = getAccessToken();
+        continue;
+      }
+      throw new Error(`${method} ${url} failed (HTTP ${res.status}): ${text}`);
+    }
+    return text ? JSON.parse(text) : {};
   }
-  const res = await fetch(url, init);
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`${method} ${url} failed (HTTP ${res.status}): ${text}`);
-  }
-  return text ? JSON.parse(text) : {};
 }
 
 function collectFiles(rootDir, deployPrefix, map, currentDir = rootDir) {
@@ -185,10 +211,10 @@ async function uploadMissingBlobs(bucket, items, token, project, concurrency = 8
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
 }
 
-async function pollAppEngineOp(opName, token, project) {
+async function pollAppEngineOpWithRefresh(opName, tokenRef, project) {
   const url = `https://appengine.googleapis.com/v1/${opName}`;
   while (true) {
-    const state = await apiJson(url, { token, project });
+    const state = await apiJson(url, { tokenRef, project });
     if (state.done) {
       if (state.error) {
         throw new Error(`App Engine operation ${opName} failed: ${JSON.stringify(state.error)}`);
@@ -266,13 +292,14 @@ async function main() {
   }
   writeJsonAtomic(SHA1_CACHE_FILE, sha1Cache);
 
-  const token = getAccessToken();
+  const tokenRef = { value: getAccessToken() };
+  const aeService = parsed.service || 'default';
   const stagedCacheFile = path.join(CACHE_DIR, `gae-staged-${args.project}.json`);
   let stagedSet = new Set(readJsonSafe(stagedCacheFile, []));
   let missing = [...sha1ToEntry.values()].filter((e) => !stagedSet.has(e.sha1));
 
   if (missing.length > 0) {
-    const remoteSet = await listStagedSha1s(bucket, token, args.project);
+    const remoteSet = await listStagedSha1s(bucket, tokenRef.value, args.project);
     stagedSet = new Set([...stagedSet, ...remoteSet]);
     writeJsonAtomic(stagedCacheFile, [...stagedSet]);
     missing = [...sha1ToEntry.values()].filter((e) => !stagedSet.has(e.sha1));
@@ -282,14 +309,14 @@ async function main() {
   if (args.dryRun) {
     const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
     console.log(
-      `[DRY-RUN] ${args.service} (${args.project}/${args.version}): ${fileMap.size} files (${hashHits} sha1 cache hits, ${sha1ToEntry.size - missing.length}/${sha1ToEntry.size} blobs already in GCS), ${missing.length} to upload (${fmtBytes(missingBytes)}) (${elapsed}s)`
+      `[DRY-RUN] ${args.service} (${args.project}/${aeService}/${args.version}): ${fileMap.size} files (${hashHits} sha1 cache hits, ${sha1ToEntry.size - missing.length}/${sha1ToEntry.size} blobs already in GCS), ${missing.length} to upload (${fmtBytes(missingBytes)}) (${elapsed}s)`
     );
     return;
   }
 
   if (missing.length > 0) {
     console.log(`==> Uploading ${missing.length} new blob(s) (${fmtBytes(missingBytes)}) to gs://${bucket}`);
-    await uploadMissingBlobs(bucket, missing, token, args.project, 8);
+    await uploadMissingBlobs(bucket, missing, tokenRef.value, args.project, 8);
     for (const e of missing) {
       stagedSet.add(e.sha1);
     }
@@ -298,18 +325,36 @@ async function main() {
     console.log(`==> All ${sha1ToEntry.size} blob(s) already cached in gs://${bucket}`);
   }
 
+  const schedulerSettings = {
+    minInstances: parsed.minInstances,
+    maxInstances: parsed.maxInstances
+  };
+  if (parsed.targetCpuUtilization !== null && !Number.isNaN(parsed.targetCpuUtilization)) {
+    schedulerSettings.targetCpuUtilization = parsed.targetCpuUtilization;
+  }
+  if (parsed.targetThroughputUtilization !== null && !Number.isNaN(parsed.targetThroughputUtilization)) {
+    schedulerSettings.targetThroughputUtilization = parsed.targetThroughputUtilization;
+  }
+  const automaticScaling = {
+    standardSchedulerSettings: schedulerSettings
+  };
+  if (parsed.maxConcurrentRequests !== null && !Number.isNaN(parsed.maxConcurrentRequests)) {
+    automaticScaling.maxConcurrentRequests = parsed.maxConcurrentRequests;
+  }
+  if (parsed.maxIdleInstances !== null && !Number.isNaN(parsed.maxIdleInstances)) {
+    automaticScaling.maxIdleInstances = parsed.maxIdleInstances;
+  }
+  if (parsed.minPendingLatency) {
+    automaticScaling.minPendingLatency = parsed.minPendingLatency;
+  }
+
   const versionPayload = {
     id: args.version,
     runtime: parsed.runtime,
     instanceClass: parsed.instanceClass,
     threadsafe: true,
     entrypoint: { shell: parsed.entrypoint },
-    automaticScaling: {
-      standardSchedulerSettings: {
-        minInstances: parsed.minInstances,
-        maxInstances: parsed.maxInstances
-      }
-    },
+    automaticScaling,
     handlers: [
       {
         urlRegex: '/.*',
@@ -322,40 +367,45 @@ async function main() {
     envVariables: parsed.envVariables,
     deployment: { files: deploymentFiles }
   };
+  if (parsed.serviceAccount) {
+    versionPayload.serviceAccount = parsed.serviceAccount;
+  }
 
-  console.log(`==> Creating App Engine version ${args.project}/${args.version} (${fileMap.size} files)...`);
+  console.log(`==> Creating App Engine version ${args.project}/${aeService}/${args.version} (${fileMap.size} files)...`);
   const createStart = Date.now();
-  const [serviceJson, createOp] = await Promise.all([
-    apiJson(`https://appengine.googleapis.com/v1/apps/${args.project}/services/default`, {
-      token,
-      project: args.project
+  const [serviceJsonRaw, createOp] = await Promise.all([
+    apiJson(`https://appengine.googleapis.com/v1/apps/${args.project}/services/${aeService}`, {
+      tokenRef,
+      project: args.project,
+      allow404: true
     }),
-    apiJson(`https://appengine.googleapis.com/v1/apps/${args.project}/services/default/versions`, {
+    apiJson(`https://appengine.googleapis.com/v1/apps/${args.project}/services/${aeService}/versions`, {
       method: 'POST',
-      token,
+      tokenRef,
       project: args.project,
       body: versionPayload
     })
   ]);
+  const serviceJson = serviceJsonRaw || {};
 
-  await pollAppEngineOp(createOp.name, token, args.project);
+  await pollAppEngineOpWithRefresh(createOp.name, tokenRef, args.project);
   console.log(`  Version created in ${((Date.now() - createStart) / 1000).toFixed(1)}s`);
 
   const currentAlloc = serviceJson.split?.allocations?.[args.version];
   if (currentAlloc !== 1) {
-    console.log(`==> Promoting traffic to ${args.version}...`);
+    console.log(`==> Promoting traffic to ${aeService}/${args.version}...`);
     const patchOp = await apiJson(
-      `https://appengine.googleapis.com/v1/apps/${args.project}/services/default?updateMask=split`,
+      `https://appengine.googleapis.com/v1/apps/${args.project}/services/${aeService}?updateMask=split`,
       {
         method: 'PATCH',
-        token,
+        tokenRef,
         project: args.project,
         body: { split: { allocations: { [args.version]: 1.0 } } }
       }
     );
-    await pollAppEngineOp(patchOp.name, token, args.project);
+    await pollAppEngineOpWithRefresh(patchOp.name, tokenRef, args.project);
   } else {
-    console.log(`  ${args.version} already serves 100% traffic; skipped redundant promote call.`);
+    console.log(`  ${aeService}/${args.version} already serves 100% traffic; skipped redundant promote call.`);
   }
 
   console.log(`${args.service} deploy total: ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);

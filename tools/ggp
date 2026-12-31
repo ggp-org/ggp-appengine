@@ -22,7 +22,7 @@ Commands:
   check [--fast] [--force]                   Run secret scan, invariants, link audit, UI copy audit, responsive audit (unless --fast), and all tests
   check-links [--external]                   Run offline internal/asset link audit (or live external URL check with --external)
   check-responsive [--app <name>]            Run concurrent async headless Chrome layout checks across built UIs
-  deploy <target> [flags]                    Fast direct REST deploy (website|tiltyard|repository|database|spectator|webplayer|all)
+  deploy <target> [flags]                    Fast direct REST deploy (website|tiltyard|tiltyard-worker|repository|database|spectator|webplayer|all)
 
 Deploy flags:
   --ui-only      Skip Java rebuild; reuse existing build/runtime/ artifacts
@@ -31,13 +31,14 @@ Deploy flags:
   --force        Force UI rebuilds even when content hash matches dist/.ggp-build.hash
 
 Targets for deploy:
-  website     Direct Firebase Hosting REST deploy (cached gzip SHA-256)
-  tiltyard    Direct Cloud Run REST deploy (3rd-party deps base + crane thin layer append)
-  database    Direct Cloud Run REST deploy (3rd-party deps base + crane thin layer append)
-  repository  Direct App Engine REST deploy (zero-copy + war-root.zip + SHA-1/GCS cache)
-  spectator   Direct App Engine REST deploy (zero-copy + SHA-1/GCS cache)
-  webplayer   Direct App Engine REST deploy (zero-copy + SHA-1/GCS cache)
-  all         Test once, build all, then deploy all 6 targets in parallel
+  website          Direct Firebase Hosting REST deploy (cached gzip SHA-256)
+  tiltyard         Direct Cloud Run REST deploy (3rd-party deps base + crane thin layer append)
+  tiltyard-worker  Direct App Engine F1 worker deploy (ggp-apollo-hrd/worker)
+  database         Direct Cloud Run REST deploy (3rd-party deps base + crane thin layer append)
+  repository       Direct App Engine REST deploy (zero-copy + war-root.zip + SHA-1/GCS cache)
+  spectator        Direct App Engine REST deploy (zero-copy + SHA-1/GCS cache)
+  webplayer        Direct App Engine REST deploy (zero-copy + SHA-1/GCS cache)
+  all              Test once, build all, then deploy all 7 targets in parallel
 
 Examples:
   ggp bootstrap
@@ -774,9 +775,45 @@ deploy_app_engine() {
   echo "$svc deploy total: $(fmt_dur "$(( $(now_ms) - t0 ))")"
 }
 
+deploy_tiltyard_worker() {
+  local ui_only="$1"
+  local skip_tests="$2"
+  local dry_run="$3"
+  local t0
+  t0="$(now_ms)"
+
+  local runtime_dir="$GGP_ROOT/ggp-tiltyard/build/runtime"
+  if [ "$ui_only" -eq 1 ]; then
+    if [ ! -f "$runtime_dir/app.jar" ] || [ ! -d "$runtime_dir/libs" ]; then
+      echo "ERROR: --ui-only requires existing $runtime_dir/app.jar and libs/" >&2
+      exit 1
+    fi
+  else
+    ensure_bootstrapped
+    if [ "$skip_tests" -eq 0 ]; then
+      gradle -p "$WORKSPACE_DIR" "test-ggp-tiltyard" "stage-ggp-tiltyard"
+    else
+      gradle -p "$WORKSPACE_DIR" "stage-ggp-tiltyard"
+    fi
+  fi
+
+  local args=(
+    --service ggp-tiltyard-worker
+    --project ggp-apollo-hrd
+    --app-yaml "$GGP_ROOT/ggp-tiltyard/worker-app.yaml"
+    --runtime-dir "$runtime_dir"
+    --version v2-java21
+  )
+  if [ "$dry_run" -eq 1 ]; then
+    args+=(--dry-run)
+  fi
+  node "$TOOLS_DIR/appengine-deploy.mjs" "${args[@]}"
+  echo "ggp-tiltyard-worker deploy total: $(fmt_dur "$(( $(now_ms) - t0 ))")"
+}
+
 cmd_deploy() {
   if [ "$#" -lt 1 ]; then
-    echo "Usage: ggp deploy <website|tiltyard|repository|database|spectator|webplayer|all> [--ui-only] [--skip-tests] [--dry-run] [--force]" >&2
+    echo "Usage: ggp deploy <website|tiltyard|tiltyard-worker|repository|database|spectator|webplayer|all> [--ui-only] [--skip-tests] [--dry-run] [--force]" >&2
     exit 1
   fi
   local target="$1"
@@ -817,12 +854,20 @@ cmd_deploy() {
     run_parallel_jobs \
       "deploy:website" "'$TOOLS_DIR/ggp' deploy website --skip-tests${dry_flag}" \
       "deploy:tiltyard" "'$TOOLS_DIR/ggp' deploy tiltyard --ui-only --skip-tests${dry_flag}" \
+      "deploy:tiltyard-worker" "'$TOOLS_DIR/ggp' deploy tiltyard-worker --ui-only --skip-tests${dry_flag}" \
       "deploy:database" "'$TOOLS_DIR/ggp' deploy database --ui-only --skip-tests${dry_flag}" \
       "deploy:repository" "'$TOOLS_DIR/ggp' deploy repository --ui-only --skip-tests${dry_flag}" \
       "deploy:spectator" "'$TOOLS_DIR/ggp' deploy spectator --ui-only --skip-tests${dry_flag}" \
       "deploy:webplayer" "'$TOOLS_DIR/ggp' deploy webplayer --ui-only --skip-tests${dry_flag}"
     return 0
   fi
+
+  case "$target" in
+    tiltyard-worker|ggp-tiltyard-worker)
+      deploy_tiltyard_worker "$ui_only" "$skip_tests" "$dry_run"
+      return 0
+      ;;
+  esac
 
   local svc
   svc="$(service_dir_name "$target")"

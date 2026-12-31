@@ -72,4 +72,16 @@ class RateLimiterTest {
         assertEquals("10.0.0.1", RateLimiter.extractClientIp(xff, "127.0.0.1", 1));
         assertEquals("192.0.2.5", RateLimiter.extractClientIp(null, "192.0.2.5", 1));
     }
+
+    @Test
+    void ipv6AddressesShareSlash64Bucket() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
+        RateLimiter limiter = new RateLimiter(2, Duration.ofMinutes(1), 100, clock);
+
+        assertTrue(limiter.check("2001:db8:abcd:0012::1").allowed());
+        assertTrue(limiter.check("2001:db8:abcd:0012::2").allowed());
+        assertFalse(limiter.check("2001:db8:abcd:0012:ffff:ffff:ffff:ffff").allowed());
+        assertTrue(limiter.check("2001:db8:abcd:0013::1").allowed());
+        assertEquals(2, limiter.trackedKeyCount());
+    }
 }

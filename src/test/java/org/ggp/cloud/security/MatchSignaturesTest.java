@@ -69,4 +69,19 @@ class MatchSignaturesTest {
         tampered.put("matchId", "legacy.match.tampered");
         assertFalse(MatchSignatures.verifySignedJson(tampered));
     }
+
+    @Test
+    void returnsFalseForNonStringSignatureOrPublicKey() throws Exception {
+        JSONObject badSig = new JSONObject();
+        badSig.put("matchId", "m1");
+        badSig.put(MatchSignatures.PK_FIELD, "0abc");
+        badSig.put(MatchSignatures.SIG_FIELD, 12345);
+        assertFalse(MatchSignatures.verifySignedJson(badSig));
+
+        JSONObject badPk = new JSONObject();
+        badPk.put("matchId", "m1");
+        badPk.put(MatchSignatures.PK_FIELD, 12345);
+        badPk.put(MatchSignatures.SIG_FIELD, "A1abc");
+        assertFalse(MatchSignatures.verifySignedJson(badPk));
+    }
 }

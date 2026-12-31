@@ -47,4 +47,31 @@ class SseBroadcasterTest {
         assertTrue(output.contains("{\"step\":3}"));
         assertTrue(output.contains(": reconnect"));
     }
+
+    @Test
+    void replaysHistoryWhenLastEventIdIsAheadOfSequence() {
+        SseBroadcaster broadcaster = new SseBroadcaster(10, 1000);
+        broadcaster.publish("match-2", "update", "{\"step\":1}");
+        List<SseBroadcaster.SseEvent> missed = broadcaster.replaySince("match-2", 999L);
+        assertEquals(1, missed.size());
+        assertEquals("{\"step\":1}", missed.get(0).data());
+    }
+
+    @Test
+    void sanitizesEventNameAndSplitsLoneCarriageReturn() {
+        SseBroadcaster.SseEvent ev = new SseBroadcaster.SseEvent(1, "upd\r\nate", "a\rb\nc");
+        String formatted = ev.format();
+        assertTrue(formatted.contains("event: update\n"));
+        assertTrue(formatted.contains("data: a\ndata: b\ndata: c\n"));
+    }
+
+    @Test
+    void evictsIdleTopicsAfterTtl() throws Exception {
+        SseBroadcaster broadcaster = new SseBroadcaster(10, 1000, 10, 10, Duration.ofMillis(10));
+        broadcaster.publish("old-topic", "ping", "{}");
+        assertEquals(1, broadcaster.topicCount());
+        Thread.sleep(25);
+        assertEquals(1, broadcaster.evictIdleTopics());
+        assertEquals(0, broadcaster.topicCount());
+    }
 }

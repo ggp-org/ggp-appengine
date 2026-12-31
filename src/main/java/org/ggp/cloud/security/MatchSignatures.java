@@ -76,9 +76,15 @@ public final class MatchSignatures {
         if (!isSignedJson(obj)) {
             throw new IllegalStateException("JSON not signed! Cannot verify.");
         }
-        String sig = obj.getString(SIG_FIELD);
+        Object sigObj = obj.opt(SIG_FIELD);
+        if (!(sigObj instanceof String sig)) {
+            return false;
+        }
         if (sig.startsWith(PREFIX_V1_SHA256)) {
-            String pk = obj.getString(PK_FIELD);
+            Object pkObj = obj.opt(PK_FIELD);
+            if (!(pkObj instanceof String pk)) {
+                return false;
+            }
             PublicKey publicKey = decodePublicKey(pk);
             if (publicKey == null) {
                 return false;

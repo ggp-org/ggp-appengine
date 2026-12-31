@@ -80,22 +80,52 @@ def parse_manifest_lines(lines: list[str]) -> dict[str, str]:
         entries[rel] = digest
     return entries
 
-def load_git_baseline_manifest(repo_dir: Path) -> dict[str, str] | None:
+ZERO_SHA = "0" * 40
+
+def load_git_baseline_manifest(repo_dir: Path, errors: list[str]) -> dict[str, str] | None:
     if not (repo_dir / ".git").exists():
         return None
+    head_res = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    head_sha = head_res.stdout.strip() if head_res.returncode == 0 else ""
+
     candidates: list[str] = []
+    explicit = os.environ.get("GGP_INVARIANT_BASE_REF", "").strip()
+    if explicit and explicit != ZERO_SHA:
+        candidates.append(explicit)
     base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
     if base_ref:
         candidates.append(f"origin/{base_ref}")
-    candidates.extend(["origin/master", "origin/main", "HEAD~1", "HEAD"])
+    candidates.extend(["origin/master", "origin/main", "HEAD~1"])
+
     for ref in candidates:
+        res_sha = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+        )
+        if res_sha.returncode != 0:
+            continue
+        ref_sha = res_sha.stdout.strip()
+        if ref_sha == head_sha:
+            # Comparing a manifest against HEAD itself is a no-op; keep looking.
+            continue
         res = subprocess.run(
-            ["git", "-C", str(repo_dir), "show", f"{ref}:{MANIFEST_NAME}"],
+            ["git", "-C", str(repo_dir), "show", f"{ref_sha}:{MANIFEST_NAME}"],
             capture_output=True,
             text=True,
         )
         if res.returncode == 0 and res.stdout.strip():
             return parse_manifest_lines(res.stdout.splitlines())
+
+    if os.environ.get("CI", "").lower() == "true" and explicit != ZERO_SHA:
+        errors.append(
+            f"Could not resolve a non-HEAD git baseline for {MANIFEST_NAME} in CI "
+            "(set GGP_INVARIANT_BASE_REF and use fetch-depth: 0)."
+        )
     return None
 
 def collect_current_kifs(repo_dir: Path) -> dict[str, str]:
@@ -165,7 +195,7 @@ def check_repository_invariants(repo_dir: Path, errors: list[str]) -> None:
             + ". Run check-invariants.sh --update-manifest after verifying it is a new game or vN+1/ version."
         )
 
-    baseline = load_git_baseline_manifest(repo_dir)
+    baseline = load_git_baseline_manifest(repo_dir, errors)
     if baseline is not None:
         for rel, base_hash in baseline.items():
             if rel not in manifest:
@@ -190,9 +220,12 @@ def check_app_yaml_secure_optional(repo_dir: Path, errors: list[str]) -> None:
             f"{app_yaml}: missing `secure: optional` (required for plain-HTTP backwards compatibility with ggp-base)."
         )
 
+SECURITY_HEADERS_REL = "src/main/java/org/ggp/cloud/web/SecurityHeaders.java"
+
 def check_no_hsts_in_security_headers(appengine_dir: Path, errors: list[str]) -> None:
-    sec_headers = appengine_dir / "src/main/java/org/ggp/cloud/http/SecurityHeaders.java"
+    sec_headers = appengine_dir / SECURITY_HEADERS_REL
     if not sec_headers.is_file():
+        errors.append(f"{sec_headers}: missing SecurityHeaders.java (no-HSTS invariant check cannot be skipped).")
         return
     text = sec_headers.read_text(encoding="utf-8")
     if "Strict-Transport-Security" in text:
@@ -216,7 +249,7 @@ if target_arg:
     if name in ("ggp-spectator", "ggp-webplayer"):
         check_app_yaml_secure_optional(repo_dir, errors)
         checked.append(f"{name}:http")
-    if name == "ggp-appengine" or (repo_dir / "src/main/java/org/ggp/cloud/http/SecurityHeaders.java").is_file():
+    if name == "ggp-appengine" or (repo_dir / SECURITY_HEADERS_REL).is_file():
         check_no_hsts_in_security_headers(repo_dir, errors)
         checked.append(f"{name}:no-hsts")
 else:

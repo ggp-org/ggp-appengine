@@ -61,6 +61,18 @@ public final class SecurityHeaders {
     }
 
     /**
+     * Strict read-only CORS headers for GET/HEAD/OPTIONS endpoints (no POST, no Authorization).
+     */
+    public static Map<String, String> publicReadOnlyCorsHeaders() {
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Access-Control-Allow-Origin", "*");
+        headers.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+        headers.put("Access-Control-Allow-Headers", "Content-Type, Last-Event-ID");
+        headers.put("Access-Control-Max-Age", "86400");
+        return headers;
+    }
+
+    /**
      * Dynamic CORS headers allowing only an explicit origin allowlist (for credentialed/auth APIs).
      */
     public static Map<String, String> allowlistedCorsHeaders(String requestOrigin, Set<String> allowedOrigins) {

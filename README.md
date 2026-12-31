@@ -4,7 +4,7 @@ Shared Java 21 cloud utilities (`org.ggp:ggp-cloud-common:2.0.0`) and unified bu
 
 ## Contents
 
-- `src/` — `ggp-cloud-common` library (Datastore helpers, Cloud Storage overflow, Secret Manager loading, Firebase Auth ID token verification, rate limiting, and bounded compression).
+- `src/` — `ggp-cloud-common` library (Datastore client helpers, SSRF-safe HTTP/1.1 client, match signature verification, Firebase/OIDC token verification, rate limiting, SSE broadcaster, security headers, and bounded compression).
 - `tools/ggp` — Unified CLI for bootstrapping, building, testing, auditing, and deploying all GGP.org repositories.
 - `tools/gradle-workspace/` — Single-daemon Gradle 8.8 composite workspace with live dependency substitution for `org.ggp:ggp-cloud-common`.
 - `tools/ggp-base-publisher/` — Packages an unmodified headless core of `ggp-org/ggp-base` with Guava relocated to `org.ggp.base.shaded.guava`.

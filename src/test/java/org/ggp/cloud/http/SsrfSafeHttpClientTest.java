@@ -350,4 +350,53 @@ class SsrfSafeHttpClientTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void dnsValidationDoesNotDeadlockWhenCalledFromPinnedVirtualThreads() throws Exception {
+        var serverExec = java.util.concurrent.Executors.newCachedThreadPool();
+        var vtExec = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(serverExec);
+        try {
+            server.createContext("/ok", ex -> {
+                byte[] body = "ok".getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().add("Content-Type", "text/plain");
+                ex.sendResponseHeaders(200, body.length);
+                ex.getResponseBody().write(body);
+                ex.close();
+            });
+            server.start();
+            int port = server.getAddress().getPort();
+            URI uri = URI.create("http://127.0.0.1:" + port + "/ok");
+
+            SsrfSafeHttpClient client = new SsrfSafeHttpClient(
+                java.time.Duration.ofSeconds(2),
+                java.time.Duration.ofSeconds(3),
+                512,
+                3,
+                true
+            );
+            int workers = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
+            java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
+            java.util.List<java.util.concurrent.Future<SsrfSafeHttpClient.HttpResult>> futures = new java.util.ArrayList<>(workers);
+            for (int i = 0; i < workers; i++) {
+                futures.add(vtExec.submit(() -> {
+                    startGate.await();
+                    synchronized (new Object()) {
+                        return client.get(uri);
+                    }
+                }));
+            }
+            startGate.countDown();
+            for (var future : futures) {
+                SsrfSafeHttpClient.HttpResult res = future.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                assertEquals(200, res.statusCode());
+                assertEquals("ok", res.bodyUtf8());
+            }
+        } finally {
+            vtExec.shutdownNow();
+            server.stop(0);
+            serverExec.shutdownNow();
+        }
+    }
 }

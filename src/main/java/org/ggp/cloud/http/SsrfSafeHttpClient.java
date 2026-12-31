@@ -26,11 +26,14 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLParameters;
@@ -63,7 +66,25 @@ public final class SsrfSafeHttpClient {
             t.setDaemon(true);
             return t;
         });
-    private static final ExecutorService DNS_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
+    private static final ExecutorService DNS_EXECUTOR = createDnsExecutor();
+
+    private static ExecutorService createDnsExecutor() {
+        AtomicInteger seq = new AtomicInteger();
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+            16,
+            16,
+            60L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(),
+            r -> {
+                Thread t = new Thread(r, "ssrf-http-dns-" + seq.incrementAndGet());
+                t.setDaemon(true);
+                return t;
+            }
+        );
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
 
     private final Duration connectTimeout;
     private final Duration requestTimeout;

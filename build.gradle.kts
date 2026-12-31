@@ -68,7 +68,7 @@ dependencies {
     api("org.slf4j:slf4j-api:2.0.20")
 
     testImplementation("com.google.firebase:firebase-admin:9.12.0")
-    testRuntimeOnly("ch.qos.logback:logback-classic:1.5.38")
+    testRuntimeOnly("ch.qos.logback:logback-classic:1.6.10")
     testImplementation("org.junit.jupiter:junit-jupiter:5.14.5")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }

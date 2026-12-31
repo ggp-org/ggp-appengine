@@ -27,7 +27,8 @@ public final class DatastoreClients {
      * otherwise Application Default Credentials (optionally scoped to {@code GOOGLE_CLOUD_PROJECT}).
      */
     public static Datastore createDefault() {
-        DatastoreOptions.Builder builder = DatastoreOptions.newBuilder();
+        DatastoreOptions.Builder builder = DatastoreOptions.newBuilder()
+            .setTransportOptions(DatastoreOptions.getDefaultHttpTransportOptions());
         String projectId = System.getenv("GOOGLE_CLOUD_PROJECT");
         if (projectId != null && !projectId.isBlank()) {
             builder.setProjectId(projectId.trim());

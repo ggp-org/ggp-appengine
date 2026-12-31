@@ -64,7 +64,7 @@ dependencies {
     compileOnly("com.google.firebase:firebase-admin:9.12.0")
     api("com.google.api-client:google-api-client:2.9.4")
     api("org.ggp:ggp-base:1.0.0")
-    api("com.fasterxml.jackson.core:jackson-databind:2.19.4")
+    api("com.fasterxml.jackson.core:jackson-databind:2.23.1")
     api("org.slf4j:slf4j-api:2.0.20")
 
     testImplementation("com.google.firebase:firebase-admin:9.12.0")

@@ -52,17 +52,22 @@ repositories {
     mavenCentral()
 }
 
+configurations.configureEach {
+    exclude(group = "io.grpc", module = "grpc-xds")
+    exclude(group = "org.conscrypt", module = "conscrypt-openjdk-uber")
+    exclude(group = "com.google.cloud", module = "google-cloud-firestore")
+}
+
 dependencies {
     api(platform("com.google.cloud:libraries-bom:26.97.0"))
     api("com.google.cloud:google-cloud-datastore")
-    api("com.google.cloud:google-cloud-storage")
-    api("com.google.cloud:google-cloud-secretmanager")
-    api("com.google.firebase:firebase-admin:9.12.0")
+    compileOnly("com.google.firebase:firebase-admin:9.12.0")
     api("com.google.api-client:google-api-client:2.9.4")
     api("org.ggp:ggp-base:1.0.0")
     api("com.fasterxml.jackson.core:jackson-databind:2.19.4")
     api("org.slf4j:slf4j-api:2.0.20")
 
+    testImplementation("com.google.firebase:firebase-admin:9.12.0")
     testRuntimeOnly("ch.qos.logback:logback-classic:1.5.38")
     testImplementation("org.junit.jupiter:junit-jupiter:5.14.5")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
